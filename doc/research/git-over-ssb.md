@@ -253,6 +253,69 @@ Ordinary posts in the issue's thread:
 `issue` and `repo` let git-ssb-web file a comment without walking the
 thread.
 
+### `git-release`: a release
+
+git-ssb had no releases; these types are ssb_git's own.
+
+```json
+{
+  "type": "git-release",
+  "repo": "%<git-repo id>.sha256",
+  "tag": "v0.4.0",
+  "tag_sha1": "…", "commit_sha1": "…",
+  "update": "%<git-update that published the tag>.sha256",
+  "title": "erlbutt v0.4.0",
+  "text": "markdown notes",
+  "assets": [
+    { "name": "erlbutt-prod-v0.4.0-darwin-arm64.tar.gz",
+      "platform": "darwin-arm64",
+      "link": "&<piece 1>.sha256", "size": 4194304,
+      "chunks": ["&<piece 2>.sha256", "&<piece 3>.sha256"],
+      "length": 8912345, "sha256": "<hex digest of the whole file>" }
+  ]
+}
+```
+
+- **The release is pinned by hash, not by name.** `tag` is the name to
+  show. `tag_sha1` is the annotated tag object, and `commit_sha1` is what
+  the tag points at. A tag that moves later does not move the release.
+  `update` is the push that published the tag, so a reader can fetch the
+  source the release names. `tag_sha1` is omitted for a lightweight tag.
+- **`assets` uses the same link shape as packs,** chunks included.
+  `link` and `size` describe the first piece. `length` and `sha256`
+  describe the whole file, so the digest matches the `.sha256` beside a
+  download mirrored elsewhere.
+- **`platform` is optional.** It is `<os>-<arch>` as the build reports
+  it. When it is absent, the asset suits every platform, like a source
+  tarball or a manual.
+- **`title` and `text` are optional,** as on an issue.
+- **`assets` may be empty.** A release can name a tag first and gain its
+  builds later.
+
+### `git-release-asset`: a build added later
+
+```json
+{ "type": "git-release-asset", "release": "%<git-release>.sha256",
+  "assets": [{ "name": "…", "platform": "linux-x86_64", "link": "&…", "size": …,
+               "length": …, "sha256": "…" }] }
+```
+
+Each build machine finishes at its own time, so a platform's build is
+published when it exists, not when the release is. The release's assets
+are the union of its own list and every asset message that counts. If two
+assets share a `name`, the later message by sequence wins.
+
+### `git-release-edit`: a change of state
+
+```json
+{ "type": "git-release-edit", "release": "%<git-release>.sha256",
+  "withdrawn": true, "text": "data loss on upgrade from v0.3; use v0.4.1" }
+```
+
+A feed cannot delete a release, but it can withdraw one. `withdrawn:
+false` reinstates it. `title` and `text` replace the release's notes when
+present. The latest edit that counts wins, by sequence.
+
 ## Architecture
 
 ```
@@ -479,6 +542,134 @@ the field sees git-ssb's behaviour. As with issue state and archive
 floors, the field is a signed statement of intent, not an access
 control.
 
+## Releases
+
+A release on a forge is a page tied to a tag, with build outputs attached.
+Its authority is the forge account that made it. On SSB a release is a
+message in the repo owner's feed, and its builds are blobs. That brings
+three things a forge page lacks:
+
+- **Builds are verified with no extra step.** The feed signature covers
+  the message, and the message names each piece of each build by sha256.
+  Anyone who knows the repo id can check a download against the author's
+  key. Separate checksum files and a separate signing key are not needed.
+- **Copies spread like everything else.** A node's blob fetcher wants
+  every blob a message names, so followers' nodes already hold a release
+  and serve it. A release is as available as the repo's most-connected
+  follower.
+- **The source is already published.** `update` names the push that
+  carried the tag, so `git clone ssb://…` followed by
+  `git archive <tag_sha1>` reproduces the source tarball a forge
+  generates.
+
+### Whose release counts
+
+A release counts only when the repo's author published it. The repo id is
+the `git-repo` message's id, and a message's author is fixed by its
+signature, so the repo id alone pins the release key. An asset message or
+an edit counts only when it comes from the author of the release it
+names. Anything else is kept and shown, marked as not counted, the same
+way issue state is handled under [State and authority](#state-and-authority).
+Once repos name maintainers, the rule becomes the repo's author or a
+maintainer.
+
+This rule means every build must be published from the author's node.
+erlbutt is one node, one identity, one feed: a second machine running
+with the same key would fork the feed. So a build made on another machine
+is copied to the author's machine and published from there. A per-repo
+list of build feeds is future work.
+
+### Publishing
+
+```
+git ssb release <tag> [--title T] [--notes FILE] [FILE…]   # publish a git-release
+git ssb release add <release-id|tag> FILE…                  # publish a git-release-asset
+git ssb release withdraw <release-id|tag> [--notes FILE]    # publish a git-release-edit
+```
+
+`git ssb release` refuses:
+
+- a tag this repo has not published;
+- a tag whose published value differs from the local one;
+- a release that already exists for the tag. Use `add` or an edit
+  instead.
+
+It stores each file as blobs, split into pieces as packs are, announces
+them with `blobs.push`, and publishes. `platform` is taken from the file
+name when it ends in a recognised `<os>-<arch>.tar.gz`, or set with
+`--platform`.
+
+The steps run in the same order as a push: blobs first, message last. An
+interrupted release leaves unreferenced blobs behind, which blob GC
+collects; it never leaves a message that names missing blobs.
+
+### Mirroring
+
+Releases are published on SSB first, and any other host receives a copy.
+For erlbutt that host is the GitHub mirror. `make release` publishes the
+SSB release, then creates the GitHub release for the same tag with `gh`:
+the same files, the notes from `text`, and a last line naming the
+`git-release` message id. A reader who installed from GitHub can confirm
+the download against the feed once they have a node. GitHub releases are
+never edited by hand. A withdrawal on SSB is copied over by editing the
+GitHub release notes.
+
+The flow never runs the other way. A release that exists only on GitHub
+was not published.
+
+### Reading
+
+The node folds the three types into two tables, as for issues:
+
+| table | holds | view |
+|---|---|---|
+| `git_release` | repo, tag, hashes, author, time, notes | `ssb_git_releases` |
+| `git_release_part` | every asset and edit message, by release | `ssb_git_releases` |
+
+State, meaning the counted assets, the current notes and withdrawal, is
+computed on read, like issue state.
+
+| method | returns |
+|---|---|
+| `git.releases({repo})` | the repo's releases, newest first, with counted assets and withdrawn flags |
+| `git.release({id})` | one release, with every asset and edit, each marked counted or not |
+
+`git ssb release download <repo> [tag] [--platform P] [--dir D]` fetches
+the pieces, asking peers with `blobs.want` when the node lacks them, as a
+fetch does for packs. It joins the pieces and checks `length` and
+`sha256` before writing the file. Without a tag it takes the newest
+release that is not withdrawn. The Emacs repo view lists releases under
+the branches.
+
+### Upgrading a node
+
+A release that a node can verify on its own lets the node upgrade itself.
+`ssb.cfg` names the repo the node takes releases from:
+
+```erlang
+{release_repo, "%TvkoTlcpiyV8DGLLAo5XzB8K+u1qnk56mxMwWmCst0g=.sha256"}.
+```
+
+`sbutt upgrade`:
+
+1. asks `git.releases` for releases newer than the running version;
+2. picks the newest one that is not withdrawn and has an asset for this
+   platform and profile;
+3. shows its notes;
+4. on confirmation, downloads and verifies it, unpacks it beside the
+   current install, and runs the new release's `install-service`, which
+   keeps the old install as `.prev` for rollback.
+
+It never installs without confirmation. The release key is the repo
+author's feed key, which also signs everything else that author
+publishes. Automatic installs would let a stolen key run code on every
+node that trusts it.
+
+`sbutt upgrade` lives in erlbutt and uses ssb_git's RPCs. A node without
+the plugin says so and stops. The first install still comes from the
+mirror, because a node is needed to fetch from SSB; after that, upgrades
+can come over SSB.
+
 ## Packaging as a plugin
 
 ssb_git is built in its own repository against erlbutt's `ssb`
@@ -550,6 +741,11 @@ clients read, with five differences:
   applied when the node reports refs, so clones, the Emacs buffers and
   push-time issue closing all see the branch.
 
+Releases are new message types, which git-ssb readers ignore, as SSB
+clients ignore any type they do not know. Their asset links have the same
+shape as pack links, so other tools that already read chunked packs can
+read releases too.
+
 A stock `git-remote-ssb` pointed at erlbutt would also need `links` and
 `blobs.size`, which the core does not serve; both would be shims
 registered by ssb_git over `ssb_links` and `blobs:size_of/1`, keeping
@@ -574,6 +770,16 @@ for "this feed has repos" to show up at the boundary.
 interested fetch. 10,429 pushes across the network is a rounding error
 against millions of messages.
 
+**Releases are heavier than pushes.** The blob fetcher wants every blob a
+message names, so a follower's node fetches every platform's build, not
+only its own. That is about 8 MB a platform for each erlbutt release, kept
+for as long as the feed is kept. That is the price of followers serving
+releases; a fetcher that skipped other platforms' assets would lower it,
+at the cost of fewer copies of each.
+
+**A release is forever too.** Withdrawing a release marks it withdrawn;
+it does not unpublish it. A build containing a secret stays published.
+
 ## Prior art
 
 - **git-ssb.** Everything above. The model is cel's; this design mostly
@@ -592,6 +798,9 @@ against millions of messages.
 ## Future work
 
 - **Maintainers**, as described under [State and authority](#state-and-authority).
+- **Build feeds:** a repo naming the feeds whose `git-release-asset`
+  messages count, so a build machine can publish its own builds instead of
+  copying them to the author's node.
 - **Deliberate pack retention** on pubs and rooms.
 - **From a commit to its push.** A command that takes a commit id, from
   any log, and opens the `git-update` that introduced it, so a push is a
@@ -623,6 +832,11 @@ the Emacs side is meant to stay small.
    `blobs` functions, and `#message{}`. Whether records belong in it at
    all, or should give way to accessors and maps so the API version rarely
    moves, is open.
+4. **Should releases be tied to git?** Nothing in a release needs a repo
+   except the tag it pins. Software not developed in git-ssb could use a
+   release type with `repo` optional, and the type would then belong to
+   no plugin. For now `git-release` is tied to a repo, because a
+   release's authority comes from the repo's author.
 
 ---
 
