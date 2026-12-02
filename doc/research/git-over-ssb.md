@@ -628,9 +628,14 @@ For erlbutt that host is the GitHub mirror, and `make release`
 4. It creates or updates the GitHub release for the tag with `gh`: the
    same packages and their `.sha256` files, the notes from `text`, a
    footer naming the `git-release` message id and its author, and
-   `erlbutt-<tag>.release.json`, the message as signed. That file lets a
-   download from GitHub be checked against the author's feed key without
-   a node: the signature over the message, then each file's sha256.
+   `erlbutt-<tag>.release.json`: the `git-release` and the asset and edit
+   messages that count for it, as signed. With ssb_git's
+   `tools/verify-release`, a download from GitHub is checked against the
+   author's feed key without a node: each message's signature and id, that
+   each is the release author's, then each file's length and sha256
+   against the current asset of its name. The key to compare with comes
+   from somewhere the reader already trusts; a signature alone proves
+   only that someone signed.
 
 GitHub releases are never edited by hand. `make release-sync` repeats
 step 4 alone: after `git ssb release withdraw`, it adds the reason to the

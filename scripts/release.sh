@@ -23,8 +23,10 @@
 #
 # The GitHub release carries the same packages, their .sha256 files, the
 # notes with a footer naming the SSB message, and <product>-<tag>.release.json:
-# that message as signed, which lets a download from GitHub be checked
-# against the author's feed key without a node.
+# the release's messages as signed (the git-release and the asset and edit
+# messages that count for it), which lets a download from GitHub be checked
+# against the author's feed key without a node (ssb_git's
+# tools/verify-release).
 #
 # Environment (the Makefile passes its variables through):
 #   TAG          the tag (default: the one at HEAD)
@@ -164,7 +166,7 @@ sync() {
     json="$DIST/$PRODUCT-$TAG.release.json"
     mkdir -p "$DIST"
     show json > "$json"
-    author=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["value"]["author"])' "$json")
+    author=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))[0]["value"]["author"])' "$json")
     repo=$(git remote get-url "$REMOTE")
 
     # Every current asset, here and as published; one missing from $DIST
@@ -190,9 +192,11 @@ sync() {
         show notes
         printf '\n\n---\n\n'
         printf 'Published on Secure Scuttlebutt as `%s` by `%s`, in `%s`.\n\n' "$id" "$author" "$repo"
-        printf '`%s` is that message as signed: it names the sha256 of every file\n' "$(basename "$json")"
-        printf "here, and the feed's key signs it. With erlbutt and its ssb_git plugin:\n"
-        printf '`git ssb release download %s %s`.\n' "$repo" "$TAG"
+        printf '`%s` holds the release'"'"'s messages as signed: they name the sha256 of\n' "$(basename "$json")"
+        printf "every file here, and the feed's key signs them. To check a download\n"
+        printf 'without a node, using ssb_git'"'"'s `tools/verify-release`:\n\n'
+        printf '    node verify-release.js --author %s %s FILE...\n\n' "$author" "$(basename "$json")"
+        printf 'With erlbutt and its ssb_git plugin: `git ssb release download %s %s`.\n' "$repo" "$TAG"
     } > "$ghnotes"
 
     if gh release view "$TAG" -R "$GH_REPO" >/dev/null 2>&1; then
