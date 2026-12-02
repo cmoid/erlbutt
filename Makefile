@@ -1,4 +1,4 @@
-.PHONY: compile rel test ct clean distclean prod devpkg prodpkg packages release
+.PHONY: compile rel test ct clean distclean prod devpkg prodpkg packages release release-sync
 REBAR=./rebar3
 
 VSN  := $(shell git describe --always --tags)
@@ -76,24 +76,32 @@ prodpkg: compile
 
 packages: devpkg prodpkg
 
-## Build this host's packages and attach them to the GitHub release for the
-## current tag.  Run on each build machine (e.g. Mac then Linux): the first call
-## creates the (published) release, later calls add their platform's assets
-## (--clobber lets a re-run replace them).  The release is published, not draft —
-## drafts can't be addressed by tag, so a per-machine create-or-upload flow can
-## only work against a published release.  Requires the gh CLI (authenticated)
-## and HEAD checked out at a tag you have pushed.
+## Releases are published on SSB first and mirrored to GitHub
+## (scripts/release.sh; doc/research/git-over-ssb.md, "Releases").
+##
+##   make release        build this host's packages, publish every package
+##                       for the tag in $(DIST) on SSB (a git-release, or a
+##                       git-release-asset for platforms added later), then
+##                       create or update the GitHub release to match.
+##   make release-sync   only the GitHub half: after `git ssb release
+##                       withdraw|reinstate`, or to retry a failed upload.
+##
+## Before: write doc/release-notes/<tag>.md and commit it (the notes are read
+## from the tag), tag, and push the tag to $(REMOTE) and then $(GH_REMOTE).
+## Builds from another machine are copied into $(DIST) with their .sha256 and
+## published from here: one node, one identity.  Needs gh (authenticated) and
+## `git ssb` on PATH, with the node running.
+##
+## SKIP_BUILD=1 publishes what is in $(DIST); FORCE=1 replaces an asset whose
+## contents differ; GH_DRY_RUN=1 prints the gh commands instead of running them.
+REMOTE    ?= origin
+GH_REMOTE ?= gh
+RELEASE_ENV = REMOTE=$(REMOTE) GH_REMOTE=$(GH_REMOTE) GH_REPO=$(GH_REPO) DIST=$(DIST) MAKE=$(MAKE)
+
 release:
-	@git describe --exact-match --tags HEAD >/dev/null 2>&1 || { \
-	  echo "ERROR: HEAD is not at a tag. Tag and push first, e.g.:"; \
-	  echo "  git tag -a v0.1.0 -m 'erlbutt v0.1.0' && git push gh v0.1.0"; \
-	  exit 1; }
-	$(MAKE) packages
-	@cd $(DIST) && \
-	  gh release create $(VSN) -R $(GH_REPO) --generate-notes --title $(VSN) \
-	      $(DEV_PKG) $(DEV_PKG).sha256 $(PROD_PKG) $(PROD_PKG).sha256 \
-	  || gh release upload $(VSN) -R $(GH_REPO) --clobber \
-	      $(DEV_PKG) $(DEV_PKG).sha256 $(PROD_PKG) $(PROD_PKG).sha256
-	@echo "==> $(PLATFORM) assets attached to release $(VSN)"
+	@$(RELEASE_ENV) ./scripts/release.sh publish
+
+release-sync:
+	@$(RELEASE_ENV) ./scripts/release.sh sync
 
 all:  clean compile test prod

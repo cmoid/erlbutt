@@ -309,12 +309,16 @@ assets share a `name`, the later message by sequence wins.
 
 ```json
 { "type": "git-release-edit", "release": "%<git-release>.sha256",
-  "withdrawn": true, "text": "data loss on upgrade from v0.3; use v0.4.1" }
+  "withdrawn": true, "reason": "data loss on upgrade from v0.3; use v0.4.1" }
 ```
 
 A feed cannot delete a release, but it can withdraw one. `withdrawn:
-false` reinstates it. `title` and `text` replace the release's notes when
-present. The latest edit that counts wins, by sequence.
+false` reinstates it. `reason` says why it was withdrawn, and belongs to
+`withdrawn`: a release's reason is the one on the edit that last set
+`withdrawn`, shown only while the release is withdrawn. So reinstating
+clears it, and a withdrawal never touches the notes. `title` and `text`
+replace the release's notes when present. The latest edit that counts
+wins, by sequence, field by field.
 
 ## Architecture
 
@@ -584,7 +588,9 @@ list of build feeds is future work.
 ```
 git ssb release <tag> [--title T] [--notes FILE] [FILE…]   # publish a git-release
 git ssb release add <release-id|tag> FILE…                  # publish a git-release-asset
-git ssb release withdraw <release-id|tag> [--notes FILE]    # publish a git-release-edit
+git ssb release withdraw <release-id|tag> [--reason TEXT]   # publish a git-release-edit
+git ssb release reinstate <release-id|tag>                  # withdrawn: false
+git ssb release list [<repo>] [--all]                       # read, --all adds uncounted
 ```
 
 `git ssb release` refuses:
@@ -606,39 +612,66 @@ collects; it never leaves a message that names missing blobs.
 ### Mirroring
 
 Releases are published on SSB first, and any other host receives a copy.
-For erlbutt that host is the GitHub mirror. `make release` publishes the
-SSB release, then creates the GitHub release for the same tag with `gh`:
-the same files, the notes from `text`, and a last line naming the
-`git-release` message id. A reader who installed from GitHub can confirm
-the download against the feed once they have a node. GitHub releases are
-never edited by hand. A withdrawal on SSB is copied over by editing the
-GitHub release notes.
+For erlbutt that host is the GitHub mirror, and `make release`
+(`scripts/release.sh`) does both halves:
+
+1. It refuses unless HEAD is at a tag pushed to the SSB remote and then
+   to the mirror with the same value, and the tag holds
+   `doc/release-notes/<tag>.md`. The notes are read from the tag, not the
+   working tree, so they are what was tagged.
+2. It builds this machine's packages and takes every
+   `erlbutt-{dev,prod}-<tag>-<os>-<arch>.tar.gz` in `dist/`, each checked
+   against its `.sha256`. Builds from other machines are copied in first.
+3. It publishes the `git-release` with them, or a `git-release-asset`
+   with the platforms not yet published. A package already published with
+   other contents is refused unless `FORCE=1`.
+4. It creates or updates the GitHub release for the tag with `gh`: the
+   same packages and their `.sha256` files, the notes from `text`, a
+   footer naming the `git-release` message id and its author, and
+   `erlbutt-<tag>.release.json`, the message as signed. That file lets a
+   download from GitHub be checked against the author's feed key without
+   a node: the signature over the message, then each file's sha256.
+
+GitHub releases are never edited by hand. `make release-sync` repeats
+step 4 alone: after `git ssb release withdraw`, it adds the reason to the
+top of the GitHub notes, and after `reinstate` it removes it. Readers of
+the script's output get `git ssb release show <tag> --print
+id|notes|reason|assets|json` from ssb_git.
 
 The flow never runs the other way. A release that exists only on GitHub
 was not published.
 
 ### Reading
 
-The node folds the three types into two tables, as for issues:
+The node folds the three types into three tables, one row per message
+or per asset, as for issues:
 
 | table | holds | view |
 |---|---|---|
-| `git_release` | repo, tag, hashes, author, time, notes | `ssb_git_releases` |
-| `git_release_part` | every asset and edit message, by release | `ssb_git_releases` |
+| `git_release` | repo, tag, hashes, author, sequence, time, notes | `ssb_git_releases` |
+| `git_release_asset` | every asset, from the release or a later asset message | `ssb_git_releases` |
+| `git_release_edit` | every edit, by release | `ssb_git_releases` |
+
+A malformed asset is left out and the rest of its message kept. An asset
+whose `name` is not a single safe path component (no `/`, no leading
+`.`, no control characters) is malformed, so a download can write the
+name as given.
 
 State, meaning the counted assets, the current notes and withdrawal, is
 computed on read, like issue state.
 
 | method | returns |
 |---|---|
-| `git.releases({repo})` | the repo's releases, newest first, with counted assets and withdrawn flags |
+| `git.releases({repo})` | the repo's releases, newest first, with counted assets, withdrawn flags and reasons |
 | `git.release({id})` | one release, with every asset and edit, each marked counted or not |
 
-`git ssb release download <repo> [tag] [--platform P] [--dir D]` fetches
-the pieces, asking peers with `blobs.want` when the node lacks them, as a
-fetch does for packs. It joins the pieces and checks `length` and
-`sha256` before writing the file. Without a tag it takes the newest
-release that is not withdrawn. The Emacs repo view lists releases under
+`git ssb release download <repo> [tag] [--platform P | --name N | --all] [--dir D]`
+fetches the pieces, asking peers with `blobs.want` when the node lacks
+them, as a fetch does for packs. It joins the pieces and checks `length`
+and `sha256` before writing the file. Without a tag it takes the newest
+release that is not withdrawn; a withdrawn release named by its tag is
+refused, with its reason, unless `--force` is given. Without `--name` or
+`--all` it takes the assets for this machine's platform. The Emacs repo view lists releases under
 the branches.
 
 ### Upgrading a node
