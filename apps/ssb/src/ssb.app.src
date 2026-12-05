@@ -13,7 +13,7 @@
                   stdlib,
                   crypto,
                   ranch,
-                  enacl,
+                  ssb_crypto,
                   esqlite]},
   {env, []},
   {mod, {ssb_app, [{ssb_log_level, notice}]}}]}.

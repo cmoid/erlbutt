@@ -873,7 +873,7 @@ live_about_test(_Config) ->
     gen_server:stop(Peer).
 
 fresh_feed_id() ->
-    #{public := Pub} = enacl:sign_keypair(),
+    #{public := Pub} = ssb_crypto:sign_keypair(),
     <<"@", (base64:encode(Pub))/binary, ".ed25519">>.
 
 %% The silkpurse app's methods appear in the manifest erlbutt serves.

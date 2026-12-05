@@ -899,7 +899,7 @@ gc_wait(Mod, N) ->
     end.
 
 gc_feed(N) ->
-    #{public := Pub, secret := Priv} = enacl:sign_keypair(),
+    #{public := Pub, secret := Priv} = ssb_crypto:sign_keypair(),
     Id = <<"@", (base64:encode(Pub))/binary, ".ed25519">>,
     Pid = utils:find_or_create_feed_pid(Id),
     lists:foldl(

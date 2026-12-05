@@ -27,8 +27,6 @@ start_ssb_node(Name, DataDir, Port, PAs) ->
 %% entries (e.g. {room, true}) before starting the application.
 start_ssb_node(Name, DataDir, Port, PAs, Env) ->
     {ok, Peer, Node} = peer:start(#{name => Name, args => PAs}),
-    rpc:call(Node, code, add_paths,
-             [[filename:join([build_dir(), "lib", "enacl", "priv"])]]),
     rpc:call(Node, application, set_env, [ssb, ssb_home, DataDir]),
     rpc:call(Node, application, set_env, [ssb, port, Port]),
     [rpc:call(Node, application, set_env, [ssb, K, V]) || {K, V} <- Env],

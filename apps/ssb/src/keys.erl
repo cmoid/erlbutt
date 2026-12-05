@@ -187,7 +187,7 @@ check_pair(PubB64, PrivB64, Id) ->
     try {base64:decode(PubB64), base64:decode(PrivB64)} of
         {<<_:32/binary>> = Pub, <<Seed:32/binary, _:32/binary>> = Priv} ->
             #{public := DerivedPub, secret := DerivedPriv} =
-                enacl:sign_seed_keypair(Seed),
+                ssb_crypto:sign_seed_keypair(Seed),
             DisplayId = display_pub(PubB64),
             if DerivedPub =/= Pub orelse DerivedPriv =/= Priv ->
                     {error, key_mismatch};

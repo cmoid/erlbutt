@@ -41,13 +41,13 @@
 %% (strings like <<"@pubkey.ed25519">>).
 -spec encrypt(binary(), [binary()]) -> binary().
 encrypt(Content, RecipientIds) when length(RecipientIds) =< ?MAX_RECIPIENTS ->
-    Nonce    = enacl:randombytes(?NONCE_BYTES),
-    BodyKey  = enacl:randombytes(?BODY_KEY_BYTES),
-    #{public := HeaderPk, secret := HeaderSk} = enacl:box_keypair(),
+    Nonce    = ssb_crypto:randombytes(?NONCE_BYTES),
+    BodyKey  = ssb_crypto:randombytes(?BODY_KEY_BYTES),
+    #{public := HeaderPk, secret := HeaderSk} = ssb_crypto:box_keypair(),
     NumRecips = length(RecipientIds),
     EncHeaders = [encrypt_header(NumRecips, BodyKey, HeaderSk, Nonce, Id)
                   || Id <- RecipientIds],
-    EncBody = enacl:secretbox(Content, Nonce, BodyKey),
+    EncBody = ssb_crypto:secretbox(Content, Nonce, BodyKey),
     Ciphertext = iolist_to_binary([Nonce, HeaderPk | EncHeaders] ++ [EncBody]),
     <<(base64:encode(Ciphertext))/binary, ".box">>.
 
@@ -80,14 +80,14 @@ is_private(_) ->
 
 encrypt_header(NumRecips, BodyKey, HeaderSk, Nonce, RecipId) ->
     RecipCurvePk = id_to_curve25519_pk(RecipId),
-    SharedSecret = enacl:curve25519_scalarmult(HeaderSk, RecipCurvePk),
-    enacl:secretbox(<<NumRecips:8, BodyKey/binary>>, Nonce, SharedSecret).
+    SharedSecret = ssb_crypto:curve25519_scalarmult(HeaderSk, RecipCurvePk),
+    ssb_crypto:secretbox(<<NumRecips:8, BodyKey/binary>>, Nonce, SharedSecret).
 
 try_decrypt(Data) ->
     <<Nonce:?NONCE_BYTES/binary,
       HeaderPk:?HEADER_PK_BYTES/binary,
       HeadersAndBody/binary>> = Data,
-    MyKey = enacl:curve25519_scalarmult(my_curve25519_sk(), HeaderPk),
+    MyKey = ssb_crypto:curve25519_scalarmult(my_curve25519_sk(), HeaderPk),
     try_headers(HeadersAndBody, Nonce, MyKey, 0).
 
 %% We don't know which slot holds our header, so try each in turn.
@@ -96,11 +96,11 @@ try_headers(HeadersAndBody, MsgNonce, MyKey, SlotIdx) when SlotIdx < ?MAX_RECIPI
     Offset = SlotIdx * ?HEADER_ENC,
     case HeadersAndBody of
         <<_:Offset/binary, Header:?HEADER_ENC/binary, _/binary>> ->
-            case enacl:secretbox_open(Header, MsgNonce, MyKey) of
+            case ssb_crypto:secretbox_open(Header, MsgNonce, MyKey) of
                 {ok, <<NumRecips:8, BodyKey:?BODY_KEY_BYTES/binary>>} ->
                     BodyStart = NumRecips * ?HEADER_ENC,
                     <<_:BodyStart/binary, EncBody/binary>> = HeadersAndBody,
-                    case enacl:secretbox_open(EncBody, MsgNonce, BodyKey) of
+                    case ssb_crypto:secretbox_open(EncBody, MsgNonce, BodyKey) of
                         {ok, Body} -> {ok, Body};
                         _          -> not_for_me
                     end;
@@ -116,13 +116,13 @@ try_headers(_, _, _, _) ->
 %% Keys on disk are ed25519; DH requires curve25519, so convert here.
 my_curve25519_sk() ->
     Ed25519Sk = base64:decode(keys:priv_key()),
-    enacl:crypto_sign_ed25519_secret_to_curve25519(Ed25519Sk).
+    ssb_crypto:crypto_sign_ed25519_secret_to_curve25519(Ed25519Sk).
 
 %% Convert a feed ID like <<"@base64pub.ed25519">> to a curve25519 pk.
 id_to_curve25519_pk(<<"@", Rest/binary>>) ->
     PubB64 = binary:replace(Rest, ~".ed25519", ~""),
     Ed25519Pk = base64:decode(PubB64),
-    enacl:crypto_sign_ed25519_public_to_curve25519(Ed25519Pk).
+    ssb_crypto:crypto_sign_ed25519_public_to_curve25519(Ed25519Pk).
 
 -ifdef(TEST).
 
@@ -142,7 +142,7 @@ not_for_me_test() ->
     {ok, CPid} = config:start_link("test/ssb.cfg"),
     {ok, KPid} = keys:start_link(),
     %% Encrypt to a random ed25519 identity that is not ours.
-    #{public := OtherEd25519Pk} = enacl:crypto_sign_ed25519_keypair(),
+    #{public := OtherEd25519Pk} = ssb_crypto:crypto_sign_ed25519_keypair(),
     OtherId = <<"@", (base64:encode(OtherEd25519Pk))/binary, ".ed25519">>,
     Boxed = encrypt(~"secret", [OtherId]),
     ?assert(decrypt(Boxed) == not_for_me),

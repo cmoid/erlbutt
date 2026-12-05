@@ -545,7 +545,7 @@ rs_cleanup(Home) ->
     ok.
 
 rs_fresh_feed() ->
-    #{public := Pub} = enacl:sign_keypair(),
+    #{public := Pub} = ssb_crypto:sign_keypair(),
     <<"@", (base64:encode(Pub))/binary, ".ed25519">>.
 
 %% Assert one contact edge by folding a contact message into the view,

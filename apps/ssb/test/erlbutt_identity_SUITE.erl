@@ -331,7 +331,7 @@ valid_chain(Node, FeedId) ->
 %% A fresh identity as an ssb-keys secret file, the way a client that
 %% manages identities writes one.
 new_secret() ->
-    #{public := Pub, secret := Priv} = enacl:sign_keypair(),
+    #{public := Pub, secret := Priv} = ssb_crypto:sign_keypair(),
     PubB64 = base64:encode(Pub),
     Id = <<"@", PubB64/binary, ".ed25519">>,
     Json = iolist_to_binary(

@@ -479,7 +479,7 @@ run_and_restore() ->
     ok = bg_wait(250),
     [Mentioned, InText, Orphan, Fresh] =
         [blobs:store(crypto:strong_rand_bytes(1000 + I)) || I <- lists:seq(1, 4)],
-    #{public := Pub, secret := Priv} = enacl:sign_keypair(),
+    #{public := Pub, secret := Priv} = ssb_crypto:sign_keypair(),
     Id = <<"@", (base64:encode(Pub))/binary, ".ed25519">>,
     Content = {[{~"type", ~"post"},
                 {~"text", <<"look ![x](", InText/binary, ")">>},

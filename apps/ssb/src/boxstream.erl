@@ -25,7 +25,7 @@
 -define(MAX_BOX_BODY, 4096).
 
 box(?BOX_END, Nonce, SecretBoxKey) ->
-    EndMsgBox = enacl:secretbox(?BOX_END,
+    EndMsgBox = ssb_crypto:secretbox(?BOX_END,
                                 Nonce,
                                 SecretBoxKey),
     {EndMsgBox, incr(Nonce)};
@@ -40,7 +40,7 @@ box(Data, Nonce, SecretBoxKey) ->
 
     DataSizBin = size(Data),
 
-    EndMsgBox = enacl:secretbox(Data,
+    EndMsgBox = ssb_crypto:secretbox(Data,
                                 incr(Nonce),
                                 SecretBoxKey),
 
@@ -50,7 +50,7 @@ box(Data, Nonce, SecretBoxKey) ->
                BodyAuthTag:16/binary>>,
 
     EncHeader =
-        enacl:secretbox(Header,Nonce,SecretBoxKey),
+        ssb_crypto:secretbox(Header,Nonce,SecretBoxKey),
 
     {combine(EncHeader, Body),
      incr(incr(Nonce))}.

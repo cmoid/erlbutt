@@ -37,7 +37,7 @@ parse(Code) ->
 %% in invite_store, and returns the invite string.
 create(Host, Port) when is_list(Host), is_integer(Port) ->
     Seed  = crypto:strong_rand_bytes(32),
-    #{public := InvPk} = enacl:sign_seed_keypair(Seed),
+    #{public := InvPk} = ssb_crypto:sign_seed_keypair(Seed),
     ok = invite_store:store(InvPk),
     %% Third field is OUR long-term pub key — the client needs it to do SHS.
     %% The seed after ~ is the invite keypair seed (the client's identity).
@@ -56,7 +56,7 @@ validate_and_consume(ClientPk) ->
 %% pub sent back, or {error, Reason} on failure.
 redeem(Code) ->
     {Host, Port, PubKey, Seed} = parse(Code),
-    #{public := InvPk, secret := InvSk} = enacl:sign_seed_keypair(Seed),
+    #{public := InvPk, secret := InvSk} = ssb_crypto:sign_seed_keypair(Seed),
     %% Host, port and the pub's identity — never Code or Seed, either of
     %% which is enough for anyone reading the log to redeem this invite.
     ?SSB_INFO("invite: redeeming an invite to ~s:~p (~s)~n",

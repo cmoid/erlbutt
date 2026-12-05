@@ -27,7 +27,7 @@ check_hello(BinData, NetId) ->
     case size(BinData) of
         64 ->
             <<Hmac:32/binary, Eph_pk:32/binary>> = BinData,
-            Valid = enacl:auth_verify(Hmac, Eph_pk, NetId),
+            Valid = ssb_crypto:auth_verify(Hmac, Eph_pk, NetId),
             <<Nonce:24/binary, _End:8/binary>> = Hmac,
             {Valid, Eph_pk, Nonce};
         _ ->
@@ -36,25 +36,25 @@ check_hello(BinData, NetId) ->
 
 gen_hello(NetId) ->
     #{public := Eph_pk,
-      secret := Eph_sk} = enacl:box_keypair(),
+      secret := Eph_sk} = ssb_crypto:box_keypair(),
     SizEph_pk = size(Eph_pk),
-    NaclAuth = enacl:auth(Eph_pk, NetId),
+    NaclAuth = ssb_crypto:auth(Eph_pk, NetId),
     SizNaclAuth = size(NaclAuth),
     <<Nonce:24/binary, _End:8/binary>> = NaclAuth,
     {Eph_sk, <<NaclAuth:SizNaclAuth/binary,
                 Eph_pk:SizEph_pk/binary>>, Nonce}.
 
 mult(Key1, Key2) ->
-    enacl:curve25519_scalarmult(Key1, Key2).
+    ssb_crypto:curve25519_scalarmult(Key1, Key2).
 
 sk_to_curve25519(Key) ->
-    enacl:crypto_sign_ed25519_secret_to_curve25519(Key).
+    ssb_crypto:crypto_sign_ed25519_secret_to_curve25519(Key).
 
 pk_to_curve25519(Key) ->
-    enacl:crypto_sign_ed25519_public_to_curve25519(Key).
+    ssb_crypto:crypto_sign_ed25519_public_to_curve25519(Key).
 
 open_box(Data, Nonce, Key) ->
-    Resp = enacl:secretbox_open(Data,Nonce,Key),
+    Resp = ssb_crypto:secretbox_open(Data,Nonce,Key),
     case Resp of
         {error, failed_verification} ->
             %% need to handle this above somewhere, for now let it crash!
@@ -64,10 +64,10 @@ open_box(Data, Nonce, Key) ->
     end.
 
 create_box(Data, Key) ->
-    enacl:secretbox(Data,?SHS_NONCE,crypto:hash(sha256, Key)).
+    ssb_crypto:secretbox(Data,?SHS_NONCE,crypto:hash(sha256, Key)).
 
 create_long_pair() ->
-    KeyPair = enacl:crypto_sign_ed25519_keypair(),
+    KeyPair = ssb_crypto:crypto_sign_ed25519_keypair(),
     {maps:get(public, KeyPair),
      maps:get(secret, KeyPair)}.
 
@@ -105,7 +105,7 @@ do_client_shake_hands(Send, Recv, RemotePubKey, NetId, OurPubKey, OurPrivKey) ->
     Shared_ab = mult(Eph_sk, ServEph_pk),
     Shared_aB = mult(Eph_sk, pk_to_curve25519(RemotePubKey)),
     ShaSab = crypto:hash(sha256, Shared_ab),
-    DetSigA = enacl:sign_detached(concat([NetId, RemotePubKey, ShaSab]), OurPrivKey),
+    DetSigA = ssb_crypto:sign_detached(concat([NetId, RemotePubKey, ShaSab]), OurPrivKey),
     Msg = concat([DetSigA, OurPubKey]),
     Box = create_box(Msg, concat([NetId, Shared_ab, Shared_aB])),
     Send(Box),
@@ -114,7 +114,7 @@ do_client_shake_hands(Send, Recv, RemotePubKey, NetId, OurPubKey, OurPrivKey) ->
     DetSigB = open_box(ServData, ?SHS_NONCE,
                        crypto:hash(sha256, concat([NetId, Shared_ab, Shared_aB, Shared_Ab]))),
     M = concat([NetId, DetSigA, OurPubKey, ShaSab]),
-    true = enacl:sign_verify_detached(DetSigB, M, RemotePubKey),
+    true = ssb_crypto:sign_verify_detached(DetSigB, M, RemotePubKey),
     SharedKey = crypto:hash(sha256,
                             crypto:hash(sha256,
                                         concat([NetId, Shared_ab, Shared_aB, Shared_Ab]))),
@@ -185,11 +185,11 @@ do_server_shake_hands(Data, Send, Recv, NetId) ->
     MsgPlain = open_box(ServData, ?SHS_NONCE,
                         crypto:hash(sha256, concat([NetId, Shared_ab, Shared_aB]))),
     <<DetSigA:64/binary, ClLong_pk:32/binary>> = MsgPlain,
-    true = enacl:sign_verify_detached(DetSigA,
+    true = ssb_crypto:sign_verify_detached(DetSigA,
                                       concat([NetId, long_pk(), ShaSab]),
                                       ClLong_pk),
     Shared_Ab = mult(Eph_sk, pk_to_curve25519(ClLong_pk)),
-    DetSigB = enacl:sign_detached(concat([NetId, DetSigA, ClLong_pk, ShaSab]), long_sk()),
+    DetSigB = ssb_crypto:sign_detached(concat([NetId, DetSigA, ClLong_pk, ShaSab]), long_sk()),
     Box = create_box(DetSigB, concat([NetId, Shared_ab, Shared_aB, Shared_Ab])),
     Send(Box),
     SharedKey = crypto:hash(sha256,

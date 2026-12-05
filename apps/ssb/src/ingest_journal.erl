@@ -337,7 +337,7 @@ ij_ensure() ->
     end.
 
 ij_make_peer() ->
-    #{public := Pub, secret := Priv} = enacl:sign_keypair(),
+    #{public := Pub, secret := Priv} = ssb_crypto:sign_keypair(),
     Id = <<"@", (base64:encode(Pub))/binary, ".ed25519">>,
     {utils:find_or_create_feed_pid(Id), Id, base64:encode(Priv)}.
 

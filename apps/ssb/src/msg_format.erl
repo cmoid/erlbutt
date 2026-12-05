@@ -186,7 +186,7 @@ utf16_length(Bin) ->
 %% case breaks.  The rules follow ssb-validate; the cases are our own.
 
 keypair() ->
-    #{public := Pub, secret := Priv} = enacl:sign_keypair(),
+    #{public := Pub, secret := Priv} = ssb_crypto:sign_keypair(),
     {iolist_to_binary(["@", base64:encode(Pub), ".ed25519"]), Priv}.
 
 %% Sign an arbitrary value proplist exactly as given — any key order, any
@@ -194,7 +194,7 @@ keypair() ->
 sign(Props, Priv) ->
     Enc = iolist_to_binary(message:ssb_encoder({Props}, fun message:ssb_encoder/3,
                                                [pretty, use_nil])),
-    Sig = enacl:sign_detached(Enc, Priv),
+    Sig = ssb_crypto:sign_detached(Enc, Priv),
     Props ++ [{~"signature", iolist_to_binary([base64:encode(Sig), ".sig.ed25519"])}].
 
 value(Author, Overrides) ->

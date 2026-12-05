@@ -270,7 +270,7 @@ vote(Pid, Id, Priv, Prev, Seq, Link, Value) ->
     ssb_feed:fetch_last_msg(Pid).
 
 like_and_unlike() ->
-    #{public := Pub, secret := Priv} = enacl:sign_keypair(),
+    #{public := Pub, secret := Priv} = ssb_crypto:sign_keypair(),
     Id = <<"@", (base64:encode(Pub))/binary, ".ed25519">>,
     P = base64:encode(Priv),
     Pid = utils:find_or_create_feed_pid(Id),

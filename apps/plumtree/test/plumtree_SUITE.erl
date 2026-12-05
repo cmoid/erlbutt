@@ -121,8 +121,6 @@ duplicate_triggers_prune_test(Config) ->
 
 start_plumtree_node(Name, DataDir, Port, PAs) ->
     {ok, Peer, Node} = peer:start(#{name => Name, args => PAs}),
-    rpc:call(Node, code, add_paths,
-             [[filename:join([ssb_ct_helper:build_dir(), "lib", "enacl", "priv"])]]),
     rpc:call(Node, application, set_env, [ssb, ssb_home, DataDir]),
     rpc:call(Node, application, set_env, [ssb, port, Port]),
     %% Use the test handler so we don't need a full SSB stack for delivery.

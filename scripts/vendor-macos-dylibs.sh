@@ -11,12 +11,11 @@
 # link their C libraries by ABSOLUTE path recorded at build time:
 #
 #   crypto.so      -> /opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib
-#   enacl_nif.so   -> /opt/homebrew/opt/libsodium/lib/libsodium.26.dylib
 #   wx (devpkg)    -> /opt/homebrew/opt/wxwidgets@3.2/lib/*.dylib
 #
 # dyld treats those as exact paths, not as a search: it never looks in
 # /usr/local, so an Intel Mac fails even with the same Homebrew formulae
-# installed, and a libsodium bump to .27 breaks a correctly-installed
+# installed, and an OpenSSL bump to libcrypto.4 breaks a correctly-installed
 # machine.  (Linux is fine unaided -- ld.so resolves by SONAME.)
 #
 # So: copy each such library in beside the object that needs it and
@@ -179,7 +178,7 @@ rm -f "$STAGE/discovered"
 ## both shipped to every user:
 ##
 ##   - the debug symbol table records absolute C source paths, e.g.
-##     /Users/<you>/code/erlbutt/_build/.../enacl/c_src/aead.c
+##     /Users/<you>/code/erlbutt/_build/.../esqlite/c_src/esqlite3_nif.c
 ##   - a NIF built as a dylib rather than a bundle (esqlite3_nif.so)
 ##     carries an absolute LC_ID_DYLIB pointing into the build tree
 ##

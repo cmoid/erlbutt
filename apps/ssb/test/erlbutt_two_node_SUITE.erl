@@ -582,7 +582,7 @@ two_node_adopts_floor_test(Config) ->
 %% offer it as a boundary.  Only a feed's owner can archive, so the message
 %% is authored directly rather than produced by ssb_feed:archive/1.
 plant_boundary(Node) ->
-    #{public := Pub, secret := Priv} = enacl:sign_keypair(),
+    #{public := Pub, secret := Priv} = ssb_crypto:sign_keypair(),
     FeedId = <<"@", (base64:encode(Pub))/binary, ".ed25519">>,
     PrevId = ~"%bm90aGluZyByZWFsIGhlcmUsIGp1c3QgYSBwcmV2aW91cw==.sha256",
     Content = {[{~"type",           ~"archive"},
@@ -602,12 +602,12 @@ plant_boundary(Node) ->
 %% out than whoever follows this feed.  Signed with a throwaway key and
 %% stored directly — the point is the follow edge, not how it arrived.
 via_feed(Node, TargetId) ->
-    #{public := Pub, secret := Priv} = enacl:sign_keypair(),
+    #{public := Pub, secret := Priv} = ssb_crypto:sign_keypair(),
     MidId = <<"@", (base64:encode(Pub))/binary, ".ed25519">>,
     Content = {[{~"type", ~"contact"}, {~"contact", TargetId},
                 {~"following", true}]},
     %% new_msg base64-decodes the secret, so hand it the encoded form —
-    %% enacl returns raw bytes.
+    %% ssb_crypto returns raw bytes.
     Msg = rpc:call(Node, message, new_msg,
                    [null, 1, Content, {MidId, base64:encode(Priv)}]),
     MidPid = rpc:call(Node, utils, find_or_create_feed_pid, [MidId]),
@@ -615,7 +615,7 @@ via_feed(Node, TargetId) ->
     MidId.
 
 fresh_feed_id() ->
-    #{public := Pub} = enacl:sign_keypair(),
+    #{public := Pub} = ssb_crypto:sign_keypair(),
     <<"@", (base64:encode(Pub))/binary, ".ed25519">>.
 
 %% A glimpse crosses the wire as the author signed it, and B checks that
@@ -741,7 +741,7 @@ two_node_stages_and_promotes_a_glimpse_test(Config) ->
 %% with previous = null is a valid one-message feed and needs no chain
 %% behind it.
 plant_glimpse(Node, Statement) ->
-    #{public := Pub, secret := Priv} = enacl:sign_keypair(),
+    #{public := Pub, secret := Priv} = ssb_crypto:sign_keypair(),
     FeedId = <<"@", (base64:encode(Pub))/binary, ".ed25519">>,
     Payload = iolist_to_binary(
                 ["{\"version\":1,\"feed\":\"", FeedId,

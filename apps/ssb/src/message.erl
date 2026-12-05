@@ -48,7 +48,7 @@ new_msg(Previous, Sequence, Content, {PubKey, PrivKey}) ->
     EncNewMsg = ssb_encoder({canonical_sign_props(NewMsg)},
                             fun ssb_encoder/3,
                             [pretty, use_nil]),
-    Sig = enacl:sign_detached(EncNewMsg,
+    Sig = ssb_crypto:sign_detached(EncNewMsg,
                               base64:decode(PrivKey)),
     EncSig = ?l2b(utils:base_64(Sig) ++ ".sig.ed25519"),
     %% Now add the sig to original msg
@@ -250,7 +250,7 @@ validate(true, MsgProps) ->
         DelSigProps = proplists:delete(~"signature", MsgProps),
         EncMsg = ssb_encoder({DelSigProps}, fun ssb_encoder/3, [pretty, use_nil]),
 
-        enacl:sign_verify_detached(SigDec, EncMsg, AuthorPk)
+        ssb_crypto:sign_verify_detached(SigDec, EncMsg, AuthorPk)
     catch
         Class:Reason when Class =:= error; Class =:= throw ->
             ?LOG_INFO("Unable to validate due to: ~p ~n",
@@ -639,7 +639,7 @@ testdata_is_valid_and_well_formed_test() ->
 
 %% Value proplist signed as given, with a throwaway key.
 signed_value(Mutate) ->
-    #{public := Pub, secret := Priv} = enacl:sign_keypair(),
+    #{public := Pub, secret := Priv} = ssb_crypto:sign_keypair(),
     Author = iolist_to_binary(["@", base64:encode(Pub), ".ed25519"]),
     Props = Mutate([{~"previous",  null},
                     {~"author",    Author},
@@ -648,7 +648,7 @@ signed_value(Mutate) ->
                     {~"hash",      ~"sha256"},
                     {~"content",   {[{~"type", ~"post"}, {~"text", ~"hi"}]}}]),
     Enc = iolist_to_binary(ssb_encoder({Props}, fun ssb_encoder/3, [pretty, use_nil])),
-    {Props, enacl:sign_detached(Enc, Priv)}.
+    {Props, ssb_crypto:sign_detached(Enc, Priv)}.
 
 with_sig(Props, SigText) ->
     Props ++ [{~"signature", SigText}].
@@ -675,7 +675,7 @@ signature_encoding_test_() ->
     [?_assertEqual(true, valid(with_sig(Props, Text))),
      %% libsodium verifies the first 64 bytes and ignores the rest, so
      %% this used to pass — under a different message id
-     ?_assert(enacl:sign_verify_detached(
+     ?_assert(ssb_crypto:sign_verify_detached(
                 <<Sig/binary, (crypto:strong_rand_bytes(24))/binary>>,
                 ssb_encoder({Props}, fun ssb_encoder/3, [pretty, use_nil]),
                 element(2, msg_format:decode_sigil(?pgv(~"author", Props),
