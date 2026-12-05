@@ -143,7 +143,7 @@ Follow = fun(Target) -> {[{<<"type">>, <<"contact">>},
 
 %% A throwaway one-message feed that follows Target.
 Mint = fun(Target) ->
-    #{public := Pub, secret := Priv} = enacl:sign_keypair(),
+    #{public := Pub, secret := Priv} = ssb_crypto:sign_keypair(),
     Id = <<"@", (base64:encode(Pub))/binary, ".ed25519">>,
     Msg = message:new_msg(null, 1, Follow(Target), {Id, base64:encode(Priv)}),
     stored = ssb_feed:store_msg(utils:find_or_create_feed_pid(Id), Msg),
@@ -159,7 +159,7 @@ ok = ebt:refresh_repl_set().
 ```
 
 `base64:encode(Priv)` is not decoration: `message:new_msg/4`
-base64-decodes the secret it is handed, and `enacl` returns raw bytes.
+base64-decodes the secret it is handed, and `ssb_crypto` returns raw bytes.
 Passing the raw key produces a signature that verifies nowhere.
 
 Each middle message is sequence 1 with `previous = null`, so it is a valid

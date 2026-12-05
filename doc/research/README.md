@@ -15,6 +15,7 @@ links back to the note behind it.
 | [archive-boundaries.md](archive-boundaries.md) | August 2026 | built | How a feed retires its early history and a reader starts partway down, with no change to validation. Written to be argued with by other implementers. |
 | [feed-glimpses.md](feed-glimpses.md) | September 2026 | built | How a feed describes itself to peers at the edge of its graph, and promotion as a private pin. |
 | [git-over-ssb.md](git-over-ssb.md) | October 2026 | built as the [ssb_git](https://github.com/cmoid/ssb_git) plugin | Git repositories, pushes, issues and pull requests as SSB messages, compatible with the old git-ssb formats. |
+| [post-quantum.md](post-quantum.md) | December 2026 | proposal | Nothing yet. Surveys what a quantum computer breaks in SSB (signatures, SHS, private-box) and proposes an order: identity model, hybrid SHS, a PQ private format, then a PQ feed format with cross-signed succession. Also tests replacing enacl with OTP crypto: feasible, with a pure-Erlang secretbox and libsodium-matching Ed25519 checks. |
 
 Also here:
 

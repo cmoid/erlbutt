@@ -6,9 +6,10 @@ Prerequisites
 
 - **Erlang/OTP 28.** The code uses the `~"..."` binary sigil, so older
   releases will not compile it.
-- **A C compiler, and libsodium** (headers included). The `enacl` NIF
-  links libsodium; on macOS `brew install libsodium`, on Debian/Ubuntu
-  `apt install libsodium-dev`. SQLite needs nothing: `esqlite` bundles it.
+- **A C compiler**, for the `esqlite` NIF, which bundles SQLite. No
+  libsodium: the cryptography is `ssb_crypto`, on OTP's `crypto`, so it
+  needs an OTP built with OpenSSL 1.1.1 or later (any stock OTP 28 is).
+  `ssb_crypto` checks this when it starts and refuses to start if not.
 - **git** — dependencies are fetched from git, and release versions come
   from `git describe`.
 

@@ -115,7 +115,7 @@ From node B's shell. `AId` is node A's feed id:
 AId = <<"@....ed25519">>,
 
 %% A throwaway identity in the middle, which follows A.
-#{public := Pub, secret := Priv} = enacl:sign_keypair(),
+#{public := Pub, secret := Priv} = ssb_crypto:sign_keypair(),
 MidId = <<"@", (base64:encode(Pub))/binary, ".ed25519">>,
 Follow = fun(Target) -> {[{<<"type">>,<<"contact">>},
                           {<<"contact">>,Target},{<<"following">>,true}]} end,
@@ -130,7 +130,7 @@ true = ebt:replicate_feed(AId).
 ```
 
 `base64:encode(Priv)` is not decoration: `message:new_msg/4` base64-decodes
-the secret it is handed, and `enacl` returns raw bytes. Passing the raw
+the secret it is handed, and `ssb_crypto` returns raw bytes. Passing the raw
 key produces a signature that verifies nowhere.
 
 The middle message is sequence 1 with `previous = null`, so it is a valid

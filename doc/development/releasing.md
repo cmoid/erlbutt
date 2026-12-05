@@ -27,7 +27,7 @@ added to all three.
 beside it. The version is `git describe`. Packages are native builds:
 they carry the build machine's ERTS, so build each platform on that
 platform. On macOS, `scripts/vendor-macos-dylibs.sh` copies the
-Homebrew libraries the NIFs link (OpenSSL, libsodium, wx) into the
+Homebrew libraries the NIFs link (OpenSSL, wx) into the
 tarball and repoints them, so a package runs on a Mac without Homebrew.
 
 What a release contains

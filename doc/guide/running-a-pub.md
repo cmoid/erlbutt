@@ -14,7 +14,7 @@ key unrecoverable.
 
 Read §1 before touching anything. The rest is mechanical.
 
-> **Short version (Oct 2026).** On the box, with Erlang 28 and libsodium
+> **Short version (Oct 2026).** On the box, with Erlang 28
 > installed (§4), and port 8008 open in the firewall:
 >
 > ```
@@ -116,13 +116,15 @@ hand-written binary protocol parser.
 Non-root user, SSH keys only, no password auth. Then:
 
 ```
-sudo apt update && sudo apt install -y build-essential libsodium-dev git
+sudo apt update && sudo apt install -y build-essential git
 sudo apt install -y unattended-upgrades
 ```
 
-`enacl` links against system libsodium, so `libsodium-dev` is required to
-build and the runtime library must stay installed. `esqlite` bundles the
-SQLite amalgamation (`SQLITE_DQS=0`) and needs nothing but a C compiler.
+The cryptography (`ssb_crypto`) runs on OTP's `crypto`, that is on the
+OpenSSL OTP was built against, so there is no libsodium to install;
+`ssb_crypto` checks OpenSSL's capabilities at start and refuses to start
+without them. `esqlite` bundles the SQLite amalgamation (`SQLITE_DQS=0`)
+and needs nothing but a C compiler.
 
 Erlang **28** — the floor is 27 (the code uses the `json` module and
 `~"..."` sigils). Distro packages are usually older, so use the Erlang

@@ -91,8 +91,8 @@ want to see after a reset.
 
 ## 3. Deploy
 
-The release contains **platform-specific NIFs** — `enacl` and, since July
-2026, `esqlite`. A package built on the Mac will not load on Linux. Build
+The release contains a **platform-specific NIF**, `esqlite` (and, before
+December 2026, `enacl`). A package built on the Mac will not load on Linux. Build
 on the target box:
 
 ```
@@ -100,8 +100,8 @@ make packages        # on the build machine for that platform
 ```
 
 `esqlite` needs a C toolchain but no system SQLite (it bundles the
-amalgamation). `enacl` needs libsodium, so the box already has a
-toolchain.
+amalgamation). The cryptography is on OTP's `crypto`, so there is no
+libsodium to install.
 
 ### If you have an SSH tunnel open, local release commands hit the REMOTE node
 
