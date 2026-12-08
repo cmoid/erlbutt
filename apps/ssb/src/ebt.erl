@@ -335,8 +335,9 @@ refuse(FeedId, AfterSeq, Lowest, Nonce) ->
     Nonce.
 
 %%
-%% The fold runs inside the feed's own process, so it must not outlive the
-%% connection: after the first failed send (the peer is gone, or stopped
+%% The fold runs in this connection's process (fold_servable/5 reads the
+%% log itself), so a slow peer holds up only its own connection.  It still
+%% must not outlive the connection: after the first failed send (the peer is gone, or stopped
 %% reading and the send timed out — see utils:send_timeout_opts/0) every
 %% remaining message is passed over without being decoded, encoded or
 %% sent.  It used to carry on through the whole feed, boxing thousands of
@@ -399,8 +400,9 @@ send_clock_ack(FeedId, Seq, OutReqNo, Socket, Nonce, Key) ->
 
 %% Build the {FeedId, encoded_int} clock entry for one feed, or `skip` if the
 %% feed process can't answer promptly.  During heavy replication a feed gen_server
-%% can be blocked for seconds inside a foldl (it does the socket sends for EBT),
-%% and a default 5s gen_server:call timeout here used to crash the whole
+%% could be blocked for seconds inside a foldl (it did the socket sends for EBT,
+%% which now run in the connection's process instead; a big store or an
+%% archive can still keep it busy), and a default 5s gen_server:call timeout here used to crash the whole
 %% connection (full DB → many busy feeds).  Skipping a momentarily busy feed just
 %% omits it from this clock; it is re-advertised on the next clock/anti-entropy.
 %%

@@ -166,15 +166,28 @@ lowest_seq(FeedPid) ->
 %%
 %% Callers still filter by sequence themselves — this decides which bytes
 %% to walk, not which to send.
+%%
+%% The live log is read here too, in the CALLER's process, not inside the
+%% feed process.  Both callers send to a peer as they go (EBT catch-up,
+%% createHistoryStream), and a fold inside the feed process meant every
+%% send to a slow or silent peer held that feed — so one phone pulling a
+%% long feed over a stalling link froze the feed for every other client
+%% of the node, and for its own stores.  Reading outside is safe: the feed
+%% process is the only writer and only ever appends, without
+%% delayed_write, so a reader sees every stored frame; a frame being
+%% written as we reach it is torn, and the fold stops cleanly before it
+%% (that message is pushed live, or comes with the next clock).  Archiving
+%% deletes the live log rather than rewriting it, so a fold already
+%% reading finishes on the old file, whose messages are all still valid.
 fold_servable(FeedId, FeedPid, AfterSeq, Fun, Acc) ->
-    {Lowest, LiveStart} = gen_server:call(FeedPid, seq_bounds, infinity),
+    {Lowest, LiveStart, LiveLog} = gen_server:call(FeedPid, read_bounds, infinity),
     %% Lowest < LiveStart is the only case where segments are both present
     %% AND allowed: lowest_held_seq/2 has already applied the archive
     %% serving policy, so this never has to ask it again — and a node with
     %% serving off never touches a segment even though it has them.
     case AfterSeq >= LiveStart - 1 orelse Lowest >= LiveStart of
         true ->
-            foldl(FeedPid, Fun, Acc);
+            utils:fold_log_file(Fun, Acc, LiveLog);
         false ->
             feed_store:fold_feed(Fun, Acc, ?b2l(utils:feed_dir(FeedId)))
     end.
@@ -269,6 +282,13 @@ handle_call(seq_bounds, _From, #state{id = Id, feed = FeedFile,
                                       last_seq = LastSeq} = State) ->
     Live = first_seq(FeedFile, LastSeq),
     {reply, {lowest_held_seq(Id, Live), Live}, State};
+
+%% The same, plus the live log's path, for fold_servable/5 to read it
+%% outside this process.
+handle_call(read_bounds, _From, #state{id = Id, feed = FeedFile,
+                                       last_seq = LastSeq} = State) ->
+    Live = first_seq(FeedFile, LastSeq),
+    {reply, {lowest_held_seq(Id, Live), Live, FeedFile}, State};
 
 handle_call(whoami, _From, #state{id = Id} = State) ->
     {reply, Id, State};
@@ -1238,6 +1258,7 @@ feed_test_() ->
       fun floored_feed_refuses_below_its_floor_test/1,
       fun ordinary_feed_serves_from_one_test/1,
       fun archived_history_is_servable_test/1,
+      fun fold_servable_runs_outside_the_feed_test/1,
       fun archive_serving_off_restores_the_guard_test/1,
       fun fetch_archived_msg_test/1,
       fun archive_writes_hint_test/1,
@@ -1920,6 +1941,31 @@ archived_history_is_servable_test({Pid, FeedId, _}) ->
                      Acc ++ [Sq]
                  end, []),
         ?assertEqual([3, 4], Tail)
+    end.
+
+%% A catch-up must not run inside the feed process: while a caller folds
+%% (and, for real, sends to a peer that may be slow), the feed must stay
+%% free to store and answer.  The fold function here calls the feed, which
+%% raised calling_self back when the fold ran in the feed's own process.
+fold_servable_runs_outside_the_feed_test({Pid, FeedId, _}) ->
+    fun() ->
+        ok = ssb_feed:post_content(Pid, ~"one"),
+        ok = ssb_feed:post_content(Pid, ~"two"),
+        Seqs = ssb_feed:fold_servable(FeedId, Pid, 0,
+                 fun(Data, Acc) ->
+                     #message{sequence = Sq} = message:decode(Data, false),
+                     ?assertEqual(FeedId, ssb_feed:whoami(Pid)),
+                     Acc ++ [Sq]
+                 end, []),
+        ?assertEqual([1, 2], Seqs),
+        %% and a store made mid-fold lands, rather than waiting for it
+        Mid = ssb_feed:fold_servable(FeedId, Pid, 0,
+                fun(_Data, 0) -> ok = ssb_feed:post_content(Pid, ~"three"), 1;
+                   (_Data, N) -> N + 1
+                end, 0),
+        ?assert(Mid >= 2),
+        ?assertEqual(3, length(ssb_feed:fold_servable(FeedId, Pid, 0,
+                                 fun(D, A) -> [D | A] end, [])))
     end.
 
 %% Turning serving off puts the guard back: the node declines to carry its
