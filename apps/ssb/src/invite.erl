@@ -126,7 +126,8 @@ recv_unbox(Socket, Key, Nonce, Buf) ->
 
 connect(Host, Port) ->
     {ok, Socket} = gen_tcp:connect(Host, Port,
-                                   [binary, {packet, 0}, {active, false}]),
+                                   [binary, {packet, 0}, {active, false}
+                                    | utils:send_timeout_opts()]),
     Socket.
 
 %% Strip "@" prefix and ".ed25519" suffix from a pub key display string.

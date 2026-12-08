@@ -1036,7 +1036,7 @@ connect(Host, Port) ->
                          {reuseaddr, true},
                          {active, false},
                          {packet, raw}
-                        ],
+                         | utils:send_timeout_opts()],
                         5000),
     Socket.
 

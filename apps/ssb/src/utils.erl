@@ -20,6 +20,7 @@
          combine/2,
          send_data/4,
          send_data_checked/4,
+         send_timeout_opts/0,
          load_term/1,
          fold_log_file/3,
          feed_dir/1,
@@ -139,6 +140,21 @@ send_data_checked(Data, Socket, Nonce, SecretBoxKey) ->
         boxstream:box(Data, Nonce, SecretBoxKey),
 
     {gen_tcp:send(Socket, EncBox), NewNonce}.
+
+%% Socket options that bound how long a send may wait on a peer that has
+%% stopped reading: a frozen phone, a dropped Wi-Fi link, a process wedged
+%% on the far side.  Without them gen_tcp:send waits for as long as the
+%% kernel keeps the connection, holding whatever process is sending — and
+%% EBT catch-up sends from inside a feed's own process (ebt:send_from/7),
+%% so a silent peer stalls that feed for everyone.  After the timeout the
+%% socket is closed, so the connection's owner sees tcp_closed and goes.
+%%
+%% ranch already applies 30 s and close to accepted sockets by default;
+%% the listener passes these explicitly so both directions share one
+%% setting (app env send_timeout_ms).
+send_timeout_opts() ->
+    [{send_timeout, application:get_env(ssb, send_timeout_ms, 30000)},
+     {send_timeout_close, true}].
 
 %% Specific to the SSB feed format, each message is prefixed with a 4 byte length
 %% field and followed by the same length field. This enables on to check that a message
@@ -274,6 +290,40 @@ log(Info) ->
            [Info]).
 
 -ifdef(TEST).
+
+%% A peer that stops reading: with send_timeout_opts/0 the send gives up
+%% with timeout and closes the socket, instead of waiting indefinitely.
+send_timeout_on_silent_peer_test() ->
+    application:set_env(ssb, send_timeout_ms, 200),
+    try
+        {ok, L} = gen_tcp:listen(0, [binary, {active, false}, {reuseaddr, true},
+                                     {recbuf, 4096}]),
+        {ok, Port} = inet:port(L),
+        %% Accepts, then never reads.
+        Holder = spawn_link(fun() -> {ok, _S} = gen_tcp:accept(L),
+                                     receive stop -> ok end end),
+        {ok, C} = gen_tcp:connect("127.0.0.1", Port,
+                                  [binary, {active, false}, {sndbuf, 4096}
+                                   | send_timeout_opts()], 2000),
+        Chunk = binary:copy(<<0>>, 65536),
+        T0 = erlang:monotonic_time(millisecond),
+        Fill = fun Loop(0) -> stuck;
+                   Loop(N) -> case gen_tcp:send(C, Chunk) of
+                                  ok -> Loop(N - 1);
+                                  Err -> Err
+                              end
+               end,
+        ?assertEqual({error, timeout}, Fill(2000)),
+        ?assert(erlang:monotonic_time(millisecond) - T0 < 10000),
+        %% send_timeout_close: the socket is gone, not left half-written.
+        %% (closed on Linux; macOS answers enotconn.)
+        ?assertMatch({error, R} when R =:= closed; R =:= enotconn,
+                     gen_tcp:send(C, <<"x">>)),
+        Holder ! stop,
+        gen_tcp:close(L)
+    after
+        application:unset_env(ssb, send_timeout_ms)
+    end.
 
 combine_test() ->
     ~"foo" = combine(nil, ~"foo"),

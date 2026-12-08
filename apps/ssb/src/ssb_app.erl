@@ -56,7 +56,8 @@ start_node(_LogLevel) ->
     catch ranch:stop_listener(erlbutt_listener),
     {ok, _} = ranch:start_listener(erlbutt_listener,
                                    ranch_tcp,
-                                   #{socket_opts => [{port, Port}],
+                                   #{socket_opts => [{port, Port}
+                                                     | utils:send_timeout_opts()],
                                      max_connections => 10,
                                      num_acceptors => 5},
                                    ssb_peer, []),

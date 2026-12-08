@@ -334,27 +334,49 @@ refuse(FeedId, AfterSeq, Lowest, Nonce) ->
                [FeedId, AfterSeq, Lowest]),
     Nonce.
 
+%%
+%% The fold runs inside the feed's own process, so it must not outlive the
+%% connection: after the first failed send (the peer is gone, or stopped
+%% reading and the send timed out — see utils:send_timeout_opts/0) every
+%% remaining message is passed over without being decoded, encoded or
+%% sent.  It used to carry on through the whole feed, boxing thousands of
+%% messages for a socket that was already closed while every other user
+%% of the feed waited.
 send_from(FeedId, Pid, AfterSeq, OutReqNo, Socket, Nonce, Key) ->
-            ssb_feed:fold_servable(FeedId, Pid, AfterSeq,
-                           fun(MsgData, NonceAcc) ->
-                                   try
-                                       #message{sequence = Seq} =
-                                           message:decode(MsgData, false),
-                                       case Seq > AfterSeq of
-                                           true ->
-                                               send_msg_data(MsgData, OutReqNo,
-                                                             Socket, NonceAcc, Key);
-                                           false ->
-                                               NonceAcc
-                                       end
-                                   catch
-                                       _:Err ->
-                                           ?SSB_INFO("EBT: skipping bad stored msg: ~p~n", [Err]),
-                                           NonceAcc
-                                   end
-                           end, Nonce).
+    Send = fun(MsgData, N) -> send_msg_data(MsgData, OutReqNo, Socket, N, Key) end,
+    {Result, NewNonce} =
+        ssb_feed:fold_servable(FeedId, Pid, AfterSeq,
+                               fun(MsgData, Acc) -> send_step(MsgData, AfterSeq, Send, Acc) end,
+                               {ok, Nonce}),
+    case Result of
+        ok -> ok;
+        {failed, Reason, Seq} ->
+            ?SSB_INFO("EBT: stopped sending ~s to the peer at seq ~p: ~p~n",
+                      [FeedId, Seq, Reason])
+    end,
+    NewNonce.
 
-%% Send a single raw message binary over the duplex stream.
+%% One message of a catch-up: send it if the peer lacks it, unless a send
+%% has already failed.  Acc is {ok, Nonce} or {{failed, Reason, Seq}, Nonce}.
+send_step(_MsgData, _AfterSeq, _Send, {{failed, _, _}, _} = Acc) ->
+    Acc;
+send_step(MsgData, AfterSeq, Send, {ok, Nonce} = Acc) ->
+    try message:decode(MsgData, false) of
+        #message{sequence = Seq} when Seq > AfterSeq ->
+            case Send(MsgData, Nonce) of
+                {ok, N}            -> {ok, N};
+                {{error, Why}, N}  -> {{failed, Why, Seq}, N}
+            end;
+        #message{} ->
+            Acc
+    catch
+        _:Err ->
+            ?SSB_INFO("EBT: skipping bad stored msg: ~p~n", [Err]),
+            Acc
+    end.
+
+%% Send a single raw message binary over the duplex stream, answering
+%% {gen_tcp:send result, NewNonce}.
 %% Only the "value" object is sent (not the full {key,value,timestamp} envelope),
 %% consistent with how createHistoryStream works with keys:false.
 send_msg_data(MsgData, OutReqNo, Socket, Nonce, Key) ->
@@ -365,7 +387,7 @@ send_msg_data(MsgData, OutReqNo, Socket, Nonce, Key) ->
     %%?SSB_DEBUG("EBT: sending msg ~p to output req ~p~n", [SendData, OutReqNo]),
     Flags = rpc_processor:create_flags(1, 0, 2),
     Header = rpc_processor:create_header(Flags, size(SendData), OutReqNo),
-    utils:send_data(utils:combine(Header, SendData), Socket, Nonce, Key).
+    utils:send_data_checked(utils:combine(Header, SendData), Socket, Nonce, Key).
 
 %% Send a single-feed clock acknowledgment back to the peer after storing a message.
 %% This tells the peer we have the feed up to Seq and still want to receive more.
@@ -461,6 +483,33 @@ check_feed_cnt(_) ->
     ok.
 
 -ifdef(TEST).
+
+%% A catch-up stops at the first failed send: nothing after it is sent,
+%% and the failure says where.  Messages the peer already has are passed
+%% over without a send.
+send_step_stops_at_first_failure_test() ->
+    Msg = fun(Seq) ->
+              message:encode(#message{id = <<"%m", (integer_to_binary(Seq))/binary>>,
+                                      previous = nil, author = <<"@a.ed25519">>,
+                                      sequence = Seq, timestamp = 1, hash = ~"sha256",
+                                      content = {[{~"type", ~"t"}]},
+                                      signature = ~"sig", received = 1, swapped = false})
+          end,
+    Self = self(),
+    %% The peer has 1 and 2; the send of 4 fails.
+    Send = fun(Data, N) ->
+               #message{sequence = S} = message:decode(Data, false),
+               Self ! {sent, S},
+               case S of
+                   4 -> {{error, timeout}, N + 1};
+                   _ -> {ok, N + 1}
+               end
+           end,
+    Result = lists:foldl(fun(M, Acc) -> send_step(M, 2, Send, Acc) end,
+                         {ok, 0}, [Msg(S) || S <- lists:seq(1, 8)]),
+    ?assertEqual({{failed, timeout, 4}, 2}, Result),
+    Sent = fun Loop(Acc) -> receive {sent, S} -> Loop([S | Acc]) after 0 -> lists:reverse(Acc) end end,
+    ?assertEqual([3, 4], Sent([])).
 
 full_clock_test() ->
     config:start_link("test/ssb.cfg"),
