@@ -142,9 +142,22 @@ running(Pid, Started) ->
 %% local time, so TZ and the locale are pinned: the node under systemd and
 %% an operator's shell can differ in both, and a live node whose start
 %% time merely PRINTS differently would be judged dead.
+%%
+%% Where ps cannot be run at all, also "".  On iOS os:cmd raises badarg
+%% (apps may not start programs), so an embedded node records no start
+%% time and judges any lock it finds stale.  That is right there: iOS
+%% runs one copy of an app, and kills it without letting it clean up, so
+%% a left-behind lock is the normal case and never a second live node.
 started(Pid) ->
-    string:trim(os:cmd("TZ=UTC LC_ALL=C ps -o lstart= -p " ++ only_digits(Pid)
-                       ++ " 2>/dev/null")).
+    started(Pid, fun os:cmd/1).
+
+started(Pid, Cmd) ->
+    try
+        string:trim(Cmd("TZ=UTC LC_ALL=C ps -o lstart= -p " ++ only_digits(Pid)
+                        ++ " 2>/dev/null"))
+    catch
+        error:_ -> ""
+    end.
 
 only_digits(Pid) ->
     [C || C <- Pid, C >= $0, C =< $9].
@@ -233,6 +246,11 @@ started_is_stable_test() ->
     ?assertNotEqual("", started(os:getpid())),
     ?assertEqual(started(os:getpid()), started(os:getpid())),
     ?assertEqual("", started("999999999")).
+
+%% Where programs cannot be started (iOS: os:cmd raises badarg), there is
+%% no start time, and a lock left behind is taken over.
+no_ps_means_no_start_time_test() ->
+    ?assertEqual("", started(os:getpid(), fun(_) -> erlang:error(badarg) end)).
 
 %% Never take over another host's lock: we cannot see whether it runs.
 other_host_never_taken_over_test() ->
