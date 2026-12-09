@@ -319,7 +319,7 @@ handle_info({tcp, Socket, Data},
         network_id_cache:record(ClientPk, WinNetId),
         RegResult = case is_self_pk(ClientPk) of
             true  -> ok;
-            false -> peer_registry:register(ClientPk, self())
+            false -> peer_registry:register_inbound(ClientPk, self())
         end,
         case RegResult of
             {duplicate, _} ->
@@ -580,6 +580,11 @@ handle_info({room_event, Kind, FeedId},
 
 handle_info({room_event, _Kind, _FeedId}, State) ->
     {noreply, State};
+
+%% The same peer connected to us again (peer_registry:register_inbound/2):
+%% it has given up on this connection, so we do too.
+handle_info({superseded, _NewPid}, State) ->
+    {stop, normal, State};
 
 handle_info(Info, State) ->
     ?SSB_INFO("Stopped presumably for normal reason: ~p ~n",[Info]),
@@ -860,11 +865,11 @@ terminate(_Reason, #sbox_state{rpc_proc = RpcProc,
                                remote_pk = RemotePk,
                                ebt_entropy_ref = EntropyRef}) when is_pid(RpcProc) ->
     cancel_ebt_timer(EntropyRef),
-    peer_registry:unregister(RemotePk),
+    peer_registry:unregister(RemotePk, self()),
     stop_rpc_proc(RpcProc),
     ok;
 terminate(_Reason, #sbox_state{remote_pk = RemotePk}) ->
-    peer_registry:unregister(RemotePk),
+    peer_registry:unregister(RemotePk, self()),
     ok;
 terminate(_Reason, _State) ->
     ok.
