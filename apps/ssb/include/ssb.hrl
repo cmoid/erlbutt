@@ -142,8 +142,13 @@
         }).
 
 -record(sbox_state, {ref,
+                %% A gen_tcp socket; {tunnel, OwnerPid, ReqNo} over a room;
+                %% {plain, Socket} on the local socket (no box-stream).
                 socket,
                 transport,
+                %% true for a connection on the local socket: an owner
+                %% client, trusted without a handshake (see ssb_peer).
+                local = false,
                 dec_sbox_key,
                 enc_sbox_key,
                 dec_nonce,

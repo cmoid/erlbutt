@@ -293,9 +293,21 @@ init([Ip, Port, PubKey]) ->
 
 %% a 0 timeout on this init is need because the ranch handshake is blocking
 %% we'll make that call and get the socket in the timeout handler.
-init({ranch, Ref, Transport, _Opts}) ->
+%% Opts is [local] for the local-socket listener (ssb_app).
+init({ranch, Ref, Transport, Opts}) ->
     {ok, #sbox_state{ref = Ref,
-                     transport = Transport}, 0}.
+                     transport = Transport,
+                     local = lists:member(local, Opts)}, 0}.
+
+%% Local socket: the bytes are muxrpc frames already, with no box-stream
+%% around them.  rpc_parse/2 carries a partial frame over to the next packet.
+handle_info({tcp, Socket, Data},
+            #sbox_state{socket = {plain, Socket},
+                        rpc_rem_bytes = RpcLeftOver} = State) ->
+    NewState = rpc_parse(combine(RpcLeftOver, Data),
+                         State#sbox_state{rpc_rem_bytes = <<>>}),
+    ok = ranch_tcp:setopts(Socket, [{active, once}]),
+    {noreply, NewState};
 
 handle_info({tcp, Socket, Data},
             #sbox_state{socket=Socket,
@@ -402,6 +414,26 @@ handle_info({tcp_closed, _Socket}, State) ->
 
 handle_info({tcp_error, _, Reason}, State) ->
     network_error(Reason, State);
+
+%% A connection on the local socket (see ssb_app:start_local_listener/1).
+%% Whoever can open the socket file is trusted as the node's owner, like
+%% ssb-server's noauth transport: the file's permissions, and on a phone
+%% the app sandbox, are the authentication.  So no handshake: the remote
+%% key is set to our own, which rpc_processor:caller_info/1 reads as
+%% owner.  And none of the peer machinery — no registry entry, blob wants
+%% or EBT: this is a client, not a peer.  It can still open those streams
+%% itself; they are ordinary RPC.
+handle_info(timeout, #sbox_state{ref = Ref, local = true} = State) ->
+    {ok, Socket} = ranch:handshake(Ref),
+    OwnPk = base64:decode(keys:pub_key()),
+    {ok, RpcProc} = rpc_processor:start_link(),
+    ok = rpc_processor:set_remote_pk(RpcProc, OwnPk),
+    ok = rpc_processor:set_owner(RpcProc, self()),
+    ok = ranch_tcp:setopts(Socket, [{active, once}]),
+    {noreply, State#sbox_state{socket = {plain, Socket},
+                               rpc_proc = RpcProc,
+                               remote_pk = OwnPk,
+                               shook_hands = 1}};
 
 handle_info(timeout, #sbox_state{ref = Ref,
                                  transport = Transport} = State) ->
@@ -726,7 +758,7 @@ handle_cast({send, Data}, #sbox_state{socket = Socket,
                                       dec_nonce = _ServerNonce,
                                       enc_nonce = EncNonce} = State) ->
     NewEncNonce = send_data(Data, Socket, EncNonce, EncBoxKey),
-    Transport:setopts(Socket, [{active, once}]),
+    Transport:setopts(raw_socket(Socket), [{active, once}]),
     {noreply, State#sbox_state{enc_nonce = NewEncNonce}};
 
 handle_cast({request_blob_wants, BlobIds, NotifyPid},
@@ -813,6 +845,11 @@ handle_cast(_Msg, State) ->
 %% Tunnel peers never registered in peer_registry (they are not direct
 %% connections); unregistering here could evict a real connection to the same
 %% peer, so only tear down our own resources.
+%% Local: never registered as a peer, so nothing to unregister — and the
+%% remote key is our own, which must not be touched in the registry.
+terminate(_Reason, #sbox_state{local = true, rpc_proc = RpcProc}) ->
+    stop_rpc_proc(RpcProc),
+    ok;
 terminate(_Reason, #sbox_state{transport = tunnel,
                                rpc_proc = RpcProc,
                                ebt_entropy_ref = EntropyRef}) ->
@@ -1180,6 +1217,9 @@ build_initial_clock(RemotePubKey) ->
         false -> FullClock
     end,
     utils:encode_rec({ClockWithRemote}).
+
+raw_socket({plain, Socket}) -> Socket;
+raw_socket(Socket)          -> Socket.
 
 is_self_pk(PubKey) ->
     try PubKey =:= base64:decode(keys:pub_key())

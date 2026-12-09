@@ -33,7 +33,8 @@
          plugins/0,
          is_room/0,
          room_name/0,
-         room_privacy/0]).
+         room_privacy/0,
+         local_socket/0]).
 
 %% gen_server callbacks
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2,
@@ -73,7 +74,9 @@
                  room_name = <<"erlbutt room">>,
                  room_privacy = open,
                  %% all | [atom()]: which plugin apps plugin_loader starts
-                 plugins = all}).
+                 plugins = all,
+                 %% undefined | absolute path of the local (noauth) socket
+                 local_socket = undefined}).
 
 %%%===================================================================
 %%% API
@@ -226,6 +229,13 @@ room_name() ->
 room_privacy() ->
     (get_config())#config.room_privacy.
 
+%% The local socket's path, or undefined (the default: no local socket).
+%% {local_socket, Path} in ssb.cfg, or app env local_socket (the cfg file
+%% wins); a relative path is under the data directory, so
+%% {local_socket, "erlbutt.sock"} puts it beside the store.
+local_socket() ->
+    (get_config())#config.local_socket.
+
 add_network_id(NetId) when is_binary(NetId) ->
     gen_server:call(?MODULE, {add_network_id, NetId}, infinity).
 
@@ -291,7 +301,12 @@ init([Config]) ->
                    room_name = application:get_env(ssb, room_name, <<"erlbutt room">>),
                    room_privacy = application:get_env(ssb, room_privacy, open),
                    replication_hops = application:get_env(ssb, replication_hops,
-                                                          ?DEFAULT_REPLICATION_HOPS)},
+                                                          ?DEFAULT_REPLICATION_HOPS),
+                   local_socket = case application:get_env(ssb, local_socket) of
+                                      {ok, P} when P =/= "", P =/= <<>> ->
+                                          filename:absname(P, RepoLoc);
+                                      _ -> undefined
+                                  end},
     %% Defaults, then the release's ssb.cfg, then the user's, then the
     %% runtime overrides — each layer wins over the one before.
     Cfg = load_overrides(load_user_cfg(Config, load_if_present(Config, Base))),
@@ -523,6 +538,10 @@ parse({room, Bool}, Cfg) when is_boolean(Bool) ->
 
 parse({room_name, Name}, Cfg) when is_binary(Name) ->
     Cfg#config{room_name = Name};
+
+parse({local_socket, Path}, #config{repo_loc = RepoLoc} = Cfg)
+  when is_list(Path), Path =/= ""; is_binary(Path), Path =/= <<>> ->
+    Cfg#config{local_socket = filename:absname(Path, RepoLoc)};
 
 parse({room_privacy, Privacy}, Cfg)
   when Privacy =:= open; Privacy =:= community; Privacy =:= restricted ->

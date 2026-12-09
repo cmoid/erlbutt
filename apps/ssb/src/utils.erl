@@ -134,6 +134,11 @@ send_data_checked(Data, {tunnel, OwnerPid, ReqNo}, Nonce, SecretBoxKey) ->
 
     {ok, NewNonce};
 
+%% Local socket: muxrpc frames go out as they are.  There is no
+%% box-stream and so no nonce; it is passed back untouched.
+send_data_checked(Data, {plain, Socket}, Nonce, _SecretBoxKey) ->
+    {gen_tcp:send(Socket, Data), Nonce};
+
 send_data_checked(Data, Socket, Nonce, SecretBoxKey) ->
 
     {EncBox, NewNonce} =
