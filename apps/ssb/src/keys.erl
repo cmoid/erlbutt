@@ -65,7 +65,7 @@ init([]) ->
                        application:get_env(ssb, mint_identity, true));
         {error, Reason} ->
             ?LOG_ERROR("keys: refusing to start, unusable secret ~s: ~p",
-                       [secret_file(), Reason]),
+                       [secret_source(), Reason]),
             {stop, {bad_secret, Reason}}
     end.
 
@@ -152,7 +152,46 @@ check_secret(File) ->
 secret_file() ->
     ?b2l(config:ssb_repo_loc()) ++ "secret".
 
+%% Where the secret comes from: the `secret` app env when it is set, and
+%% the secret file in the data directory otherwise.
+%%
+%% The app env is for an embedding that keeps the key somewhere better
+%% than a file, such as the iOS app, which holds it in the Keychain and
+%% hands it over at boot.  It is the file's contents (ssb-keys JSON; `#`
+%% comment lines allowed), checked the same way.  A node given its secret
+%% this way never writes one, and never mints: an embedding that passes a
+%% secret has an identity, and when it has none it leaves the env unset,
+%% so the node mints into the file as usual and the embedding takes it
+%% from there.
+secret_source() ->
+    case application:get_env(ssb, secret) of
+        {ok, _} -> "(from the secret app env)";
+        undefined -> secret_file()
+    end.
+
 fetch_key() ->
+    case application:get_env(ssb, secret) of
+        {ok, Secret} -> secret_from_env(Secret);
+        undefined -> fetch_key_file()
+    end.
+
+secret_from_env(Secret) ->
+    try iolist_to_binary(Secret) of
+        Bin ->
+            Lines = [L || L <- binary:split(Bin, ~"\n", [global]),
+                          not is_comment(L)],
+            parse_secret(iolist_to_binary(lists:join(~"\n", Lines)))
+    catch
+        error:badarg -> {error, {bad_secret_env, not_text}}
+    end.
+
+is_comment(Line) ->
+    case string:trim(Line, leading) of
+        <<"#", _/binary>> -> true;
+        _ -> false
+    end.
+
+fetch_key_file() ->
     case file:open(secret_file(), [read]) of
         {error, enoent} ->
             ?LOG_INFO("first time empty dir ~n"),
@@ -304,6 +343,28 @@ id_is_optional_test() ->
 
 %% The dangerous one: it parses, and the node would boot as Pub while
 %% signing with someone else's private key.
+secret_from_env_test() ->
+    {Pub, Priv} = pair(),
+    Body = iolist_to_binary([prelude(), make_json({Pub, Priv}), suffix(Pub)]),
+    Want = {ok, {?l2b(base_64(Pub)), ?l2b(base_64(Priv))}},
+    ?assertEqual(Want, secret_from_env(Body)),
+    ?assertEqual(Want, secret_from_env(binary_to_list(Body))),
+    {Pub2, _} = pair(),
+    {_, Priv2} = pair(),
+    ?assertEqual({error, key_mismatch}, secret_from_env(make_json({Pub2, Priv2}))).
+
+%% With the env set, init/1 uses it and never looks at (or writes) a file.
+init_uses_secret_env_test() ->
+    {Pub, Priv} = pair(),
+    application:set_env(ssb, secret, make_json({Pub, Priv})),
+    try
+        ?assertEqual({ok, #state{pub_key = ?l2b(base_64(Pub)),
+                                 priv_key = ?l2b(base_64(Priv))}},
+                     init([]))
+    after
+        application:unset_env(ssb, secret)
+    end.
+
 mismatched_pair_refused_test() ->
     {Pub, _} = pair(),
     {_, Priv} = pair(),
