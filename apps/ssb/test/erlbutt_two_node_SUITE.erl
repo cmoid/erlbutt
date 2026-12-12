@@ -33,7 +33,8 @@
          two_node_adopts_floor_test/1,
          two_node_glimpse_offers_test/1,
          two_node_stages_and_promotes_a_glimpse_test/1,
-         two_node_ebt_bulk_catch_up_test/1]).
+         two_node_ebt_bulk_catch_up_test/1,
+         two_node_new_follow_starts_at_once_test/1]).
 
 -include_lib("common_test/include/ct.hrl").
 -include_lib("eunit/include/eunit.hrl").
@@ -62,7 +63,8 @@ all() ->
      two_node_adopts_floor_test,
      two_node_glimpse_offers_test,
      two_node_stages_and_promotes_a_glimpse_test,
-     two_node_ebt_bulk_catch_up_test].
+     two_node_ebt_bulk_catch_up_test,
+     two_node_new_follow_starts_at_once_test].
 
 init_per_suite(Config) ->
     %% peer:start/1 requires the calling node to be distributed.
@@ -818,6 +820,40 @@ two_node_ebt_bulk_catch_up_test(Config) ->
     %% a message here is about 650 bytes on the wire; twice that would mean
     %% a good share went twice
     ?assert(Recv div max(1, New) < 1300),
+    rpc:call(NodeB, gen_server, stop, [PeerPid]).
+
+%% A feed followed while a connection is up starts replicating at once,
+%% not with the next anti-entropy clock (30 s).  A phone restored onto an
+%% empty store spent 25 s of a 45 s first sync waiting for exactly that.
+two_node_new_follow_starts_at_once_test(Config) ->
+    NodeA = ?config(node_a, Config),
+    NodeB = ?config(node_b, Config),
+    ACurvePk = rpc:call(NodeA, base64, decode, [rpc:call(NodeA, keys, pub_key, [])]),
+    {ok, PeerPid} = rpc:call(NodeB, ssb_peer, start, ["localhost", ?PORT_A, ACurvePk]),
+    rpc:call(NodeB, ssb_peer, request_ebt, [PeerPid]),
+    ?assert(wait_until(fun() -> rpc:call(NodeB, ssb_peer, replicating, [PeerPid]) =:= true end, 20)),
+    %% the opening clock exchange is over
+    timer:sleep(1000),
+    %% X: a feed only A has, and A replicates
+    #{public := Pub, secret := Priv} = ssb_crypto:sign_keypair(),
+    X = <<"@", (base64:encode(Pub))/binary, ".ed25519">>,
+    Msg = rpc:call(NodeA, message, new_msg,
+                   [null, 1, {[{~"type", ~"post"}, {~"text", ~"x"}]},
+                    {X, base64:encode(Priv)}]),
+    XPidA = rpc:call(NodeA, utils, find_or_create_feed_pid, [X]),
+    stored = rpc:call(NodeA, ssb_feed, store_msg, [XPidA, Msg]),
+    ok = follow_feed(NodeA, X),
+    %% B follows X: its replication set grows, and it tells A now
+    T0 = erlang:monotonic_time(millisecond),
+    ok = follow_feed(NodeB, X),
+    XPidB = rpc:call(NodeB, utils, find_or_create_feed_pid, [X]),
+    Got = fun() -> case rpc:call(NodeB, ssb_feed, fetch_last_msg, [XPidB]) of
+                       #message{sequence = 1} -> true;
+                       _ -> false
+                   end
+          end,
+    ?assert(wait_until(Got, 20)),
+    ct:pal("new follow replicated in ~w ms", [erlang:monotonic_time(millisecond) - T0]),
     rpc:call(NodeB, gen_server, stop, [PeerPid]).
 
 follow_feed(Node, TargetId) ->

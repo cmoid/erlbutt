@@ -538,6 +538,32 @@ handle_info(ebt_anti_entropy, #sbox_state{ebt_active = true,
 handle_info(ebt_anti_entropy, State) ->
     {noreply, State};
 
+%% Feeds just joined our replication set (ebt:announce/1): tell the peer
+%% we want them now, rather than with the next anti-entropy clock.
+handle_info({ebt_note, Feeds}, #sbox_state{ebt_active = true,
+                                           ebt_out_req = OutReq,
+                                           socket = Socket,
+                                           enc_sbox_key = Key,
+                                           enc_nonce = Nonce} = State) ->
+    case ebt:clock_for(Feeds) of
+        {[]} ->
+            {noreply, State};
+        Clock ->
+            Body = utils:encode_rec(Clock),
+            Header = rpc_processor:create_header(rpc_processor:create_flags(1, 0, 2),
+                                                 size(Body), OutReq),
+            case utils:send_data_checked(combine(Header, Body), Socket, Nonce, Key) of
+                {ok, NewNonce} ->
+                    {noreply, State#sbox_state{enc_nonce = NewNonce}};
+                {{error, Reason}, NewNonce} ->
+                    ?SSB_INFO("EBT: note send failed (~p), closing~n", [Reason]),
+                    {stop, {shutdown, {ebt_send_failed, Reason}},
+                     State#sbox_state{enc_nonce = NewNonce}}
+            end
+    end;
+handle_info({ebt_note, _Feeds}, State) ->
+    {noreply, State};
+
 %% A peer joined/left the room; push presence updates on whichever stream(s)
 %% this peer opened: room.attendants (2.0, {type,id} deltas) and/or
 %% tunnel.endpoints (1.0, the full id array).  Sends use our own enc_nonce,

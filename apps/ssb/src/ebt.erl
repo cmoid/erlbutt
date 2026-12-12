@@ -16,6 +16,7 @@
 -export([start_link/0,
          initial_vector/0,
          full_clock/0,
+         clock_for/1,
          replicate_feed/1,
          refresh_repl_set/0,
          compute_repl_set/0,
@@ -94,6 +95,20 @@ full_clock() ->
                        end
                end
        end, repl_set_feeds())}.
+
+%% A clock with only Feeds in it (those we can answer for now).
+clock_for(Feeds) ->
+    {lists:filtermap(
+       fun(FeedId) ->
+               case utils:find_or_create_feed_pid(FeedId) of
+                   bad -> false;
+                   Pid ->
+                       case clock_entry_for(FeedId, Pid) of
+                           skip  -> false;
+                           Entry -> {true, Entry}
+                       end
+               end
+       end, Feeds)}.
 
 %% Notice connections that are up but replicating nothing.
 %%
@@ -252,7 +267,7 @@ schedule_repl_refresh() ->
 %% anyway", which is what promoting a glimpse does (see feed_pins).
 recompute_repl_set() ->
     try
-        replace_repl_set(compute_repl_set())
+        announce(replace_repl_set(compute_repl_set()))
     catch Class:Reason ->
         ?SSB_INFO("EBT: repl set recompute failed: ~p~n", [{Class, Reason}]),
         ok
@@ -268,11 +283,30 @@ recompute_repl_set() ->
 %% 1,200 messages a second that happened on the 20 s refresh: one message
 %% lost, the rest of the feed rejected as chain-broken, and an 80 s wait
 %% until the sender sent it again.
+%%
+%% Answers the feeds that joined, for announce/1.
 replace_repl_set(Set) ->
+    Added = [F || F <- lists:usort(Set), not ets:member(?REPL_SET, F)],
     true = ets:insert(?REPL_SET, [{F} || F <- Set]),
     Keep = sets:from_list(Set, [{version, 2}]),
     [ets:delete(?REPL_SET, F) || {F} <- ets:tab2list(?REPL_SET),
                                  not sets:is_element(F, Keep)],
+    Added.
+
+%% Tell every connection about feeds that just joined the set, so each
+%% sends its peer a note for them now (ssb_peer, {ebt_note, Feeds}).
+%%
+%% Otherwise a peer hears that we want a feed only with the next
+%% anti-entropy clock, up to ?DEFAULT_EBT_ENTROPY_MS later.  A new follow
+%% sat idle that long; so did a phone restored onto an empty store, whose
+%% follows come back with its own feed: 25 s of a 45 s first sync.
+announce([]) ->
+    ok;
+announce(Added) ->
+    Peers = [Pid || {_, Pid} <- peer_registry:all()],
+    ?SSB_INFO("EBT: replicating ~p more feed(s); telling ~p peer(s)~n",
+              [length(Added), length(Peers)]),
+    [Pid ! {ebt_note, Added} || Pid <- Peers],
     ok.
 
 %% The replication set, computed fresh rather than read from the cache.
@@ -603,15 +637,20 @@ replace_repl_set_has_no_gap_test() ->
                 _ -> false
             end,
     Stay = <<"@stay.ed25519">>,
-    ok = replace_repl_set([Stay]),
+    [Stay] = replace_repl_set([Stay]),
     Self = self(),
     Reader = spawn(fun() -> Self ! {misses, read_loop(Stay, 0, 0)} end),
-    [ok = replace_repl_set([Stay | [<<"@f", (integer_to_binary(I))/binary>>
-                                    || I <- lists:seq(1, I rem 50)]])
+    [replace_repl_set([Stay | [<<"@f", (integer_to_binary(I))/binary>>
+                               || I <- lists:seq(1, I rem 50)]])
      || I <- lists:seq(1, 20000)],
     Reader ! stop,
     receive {misses, M} -> ?assertEqual(0, M) end,
-    ok = replace_repl_set([]),
+    [] = replace_repl_set([]),
+    %% what joined, and only that
+    ?assertEqual([<<"@a">>, <<"@b">>], replace_repl_set([<<"@b">>, <<"@a">>])),
+    ?assertEqual([<<"@c">>], replace_repl_set([<<"@a">>, <<"@b">>, <<"@c">>])),
+    ?assertEqual([], replace_repl_set([<<"@a">>])),
+    [] = replace_repl_set([]),
     ?assertNot(replicate_feed(Stay)),
     Owned andalso ets:delete(?REPL_SET).
 
