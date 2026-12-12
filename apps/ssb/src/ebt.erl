@@ -252,14 +252,28 @@ schedule_repl_refresh() ->
 %% anyway", which is what promoting a glimpse does (see feed_pins).
 recompute_repl_set() ->
     try
-        Set = compute_repl_set(),
-        ets:delete_all_objects(?REPL_SET),
-        [ets:insert(?REPL_SET, {F}) || F <- Set],
-        ok
+        replace_repl_set(compute_repl_set())
     catch Class:Reason ->
         ?SSB_INFO("EBT: repl set recompute failed: ~p~n", [{Class, Reason}]),
         ok
     end.
+
+%% Make the cached set Set without a moment in which a feed that stays in
+%% it is missing: insert the new set (one insert, atomic to readers), then
+%% delete only what left.
+%%
+%% It used to empty the table and refill it.  replicate_feed/1 is asked for
+%% every message received, and a message that arrived in between was
+%% dropped as "not replicated" (logged at debug only).  On a phone storing
+%% 1,200 messages a second that happened on the 20 s refresh: one message
+%% lost, the rest of the feed rejected as chain-broken, and an 80 s wait
+%% until the sender sent it again.
+replace_repl_set(Set) ->
+    true = ets:insert(?REPL_SET, [{F} || F <- Set]),
+    Keep = sets:from_list(Set, [{version, 2}]),
+    [ets:delete(?REPL_SET, F) || {F} <- ets:tab2list(?REPL_SET),
+                                 not sets:is_element(F, Keep)],
+    ok.
 
 %% The replication set, computed fresh rather than read from the cache.
 %% Shared with feed_gc so that "what we replicate" and "what we keep" can
@@ -580,6 +594,32 @@ send_step_stops_at_first_failure_test() ->
     ?assertEqual({{failed, timeout, 4}, 2, 3}, Result),
     Sent = fun Loop(Acc) -> receive {sent, S} -> Loop([S | Acc]) after 0 -> lists:reverse(Acc) end end,
     ?assertEqual([3, 4], Sent([])).
+
+%% While the set is replaced over and over, a feed in every version of it
+%% is never reported missing.
+replace_repl_set_has_no_gap_test() ->
+    Owned = case ets:info(?REPL_SET) of
+                undefined -> ets:new(?REPL_SET, [set, named_table, public]), true;
+                _ -> false
+            end,
+    Stay = <<"@stay.ed25519">>,
+    ok = replace_repl_set([Stay]),
+    Self = self(),
+    Reader = spawn(fun() -> Self ! {misses, read_loop(Stay, 0, 0)} end),
+    [ok = replace_repl_set([Stay | [<<"@f", (integer_to_binary(I))/binary>>
+                                    || I <- lists:seq(1, I rem 50)]])
+     || I <- lists:seq(1, 20000)],
+    Reader ! stop,
+    receive {misses, M} -> ?assertEqual(0, M) end,
+    ok = replace_repl_set([]),
+    ?assertNot(replicate_feed(Stay)),
+    Owned andalso ets:delete(?REPL_SET).
+
+read_loop(F, N, Misses) ->
+    receive stop -> Misses
+    after 0 ->
+        read_loop(F, N + 1, Misses + case replicate_feed(F) of true -> 0; false -> 1 end)
+    end.
 
 %% A note below what was sent recently is in flight; an old one, or one at
 %% or above what was sent, is believed.
