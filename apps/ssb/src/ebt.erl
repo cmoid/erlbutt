@@ -35,6 +35,19 @@
 -define(REPL_SET, ebt_repl_set).
 -define(REPL_REFRESH_MS, 20000).
 
+%% Acks: a receiver tells the sender how far it has got, at most once per
+%% ?ACK_MS for all the feeds that moved, not once per message.  What is left
+%% when a burst ends goes with the next anti-entropy clock (ssb_peer, every
+%% ?DEFAULT_EBT_ENTROPY_MS), which carries every feed anyway.
+-define(ACK_MS, 1000).
+
+%% A note below what this connection has already sent means the messages
+%% are still in flight, not that the peer is behind: for this long after
+%% the last send.  Past it, a note still that low is believed and the feed
+%% is sent again from there, so a message the peer really did not take is
+%% not lost for the life of the connection.
+-define(IN_FLIGHT_MS, 60000).
+
 %% ebt is both a gen_server (supervised singleton in ssb_sup) and an
 %% rpc_behavior (callbacks invoked per-connection by each rpc_processor).
 %% The gen_server carries no state; all connection context arrives via args.
@@ -167,7 +180,8 @@ handle_data(ReqNo, Body, #ssb_conn{socket = Socket,
                     ?SSB_DEBUG("EBT: received message from peer ~n", []),
                     case store_message(Body) of
                         {ok, FeedId, Seq} ->
-                            send_clock_ack(FeedId, Seq, -ReqNo, Socket, Nonce, Key);
+                            ack_later(FeedId, Seq),
+                            flush_acks(-ReqNo, Socket, Nonce, Key);
                         _ ->
                             %% skipped (duplicate) or error: no ack.
                             Nonce
@@ -309,8 +323,9 @@ send_feed_msgs_after(FeedId, {true, true, AfterSeq}, OutReqNo, Socket, Nonce, Ke
         true  -> send_feed_msgs_after_ok(FeedId, AfterSeq, OutReqNo, Socket, Nonce, Key)
     end.
 
-send_feed_msgs_after_ok(FeedId, AfterSeq, OutReqNo, Socket, Nonce, Key) ->
+send_feed_msgs_after_ok(FeedId, PeerSeq, OutReqNo, Socket, Nonce, Key) ->
     Pid = utils:find_or_create_feed_pid(FeedId),
+    AfterSeq = sent_floor(FeedId, PeerSeq, now_ms()),
     case Pid of
         bad ->
             Nonce;
@@ -321,6 +336,54 @@ send_feed_msgs_after_ok(FeedId, AfterSeq, OutReqNo, Socket, Nonce, Key) ->
                 {false, Lowest} -> refuse(FeedId, AfterSeq, Lowest, Nonce)
             end
     end.
+
+%%%-------------------------------------------------------------------
+%%% What this connection has sent, and acks not yet sent
+%%%
+%%% Both are per connection, so they live in the process dictionary of the
+%%% process that runs handle_data/3 and handle_clock/5: the connection's
+%%% rpc_processor.  They go when the connection does.
+%%%
+%%% Why the sender keeps count: every note used to start a catch-up from
+%%% the note's sequence.  A receiver acked each message it stored, so a
+%%% sender that had just sent 1..12969 read 12969 acks and, for each,
+%%% sent the rest of the feed again: quadratic, and hidden only because
+%%% the two ends deadlocked first (the acks filled the TCP buffers while
+%%% the sender was not reading).
+%%%-------------------------------------------------------------------
+
+%% Where to send FeedId from, given the peer's note: the note, unless this
+%% connection has sent further recently enough for the rest to be in
+%% flight.
+sent_floor(FeedId, PeerSeq, Now) ->
+    case get({ebt_sent, FeedId}) of
+        {Sent, At} when Sent > PeerSeq, Now - At < ?IN_FLIGHT_MS -> Sent;
+        _ -> PeerSeq
+    end.
+
+mark_sent(_FeedId, Last, From, _Now) when Last =< From -> ok;
+mark_sent(FeedId, Last, _From, Now) -> put({ebt_sent, FeedId}, {Last, Now}), ok.
+
+ack_later(FeedId, Seq) ->
+    Pending = case get(ebt_acks) of undefined -> #{}; P -> P end,
+    put(ebt_acks, Pending#{FeedId => max(Seq, maps:get(FeedId, Pending, 0))}),
+    ok.
+
+%% Send the pending acks as one note if ?ACK_MS has passed since the last.
+%% The first message of a burst is acked at once.
+flush_acks(OutReqNo, Socket, Nonce, Key) ->
+    Now = now_ms(),
+    Last = case get(ebt_acks_at) of undefined -> Now - ?ACK_MS; T -> T end,
+    case get(ebt_acks) of
+        Pending when is_map(Pending), map_size(Pending) > 0, Now - Last >= ?ACK_MS ->
+            put(ebt_acks, #{}),
+            put(ebt_acks_at, Now),
+            send_clock_note(Pending, OutReqNo, Socket, Nonce, Key);
+        _ ->
+            Nonce
+    end.
+
+now_ms() -> erlang:monotonic_time(millisecond).
 
 %% The peer is below what our live log can chain to.
 %%
@@ -345,10 +408,11 @@ refuse(FeedId, AfterSeq, Lowest, Nonce) ->
 %% of the feed waited.
 send_from(FeedId, Pid, AfterSeq, OutReqNo, Socket, Nonce, Key) ->
     Send = fun(MsgData, N) -> send_msg_data(MsgData, OutReqNo, Socket, N, Key) end,
-    {Result, NewNonce} =
+    {Result, NewNonce, Last} =
         ssb_feed:fold_servable(FeedId, Pid, AfterSeq,
                                fun(MsgData, Acc) -> send_step(MsgData, AfterSeq, Send, Acc) end,
-                               {ok, Nonce}),
+                               {ok, Nonce, AfterSeq}),
+    mark_sent(FeedId, Last, AfterSeq, now_ms()),
     case Result of
         ok -> ok;
         {failed, Reason, Seq} ->
@@ -358,15 +422,17 @@ send_from(FeedId, Pid, AfterSeq, OutReqNo, Socket, Nonce, Key) ->
     NewNonce.
 
 %% One message of a catch-up: send it if the peer lacks it, unless a send
-%% has already failed.  Acc is {ok, Nonce} or {{failed, Reason, Seq}, Nonce}.
-send_step(_MsgData, _AfterSeq, _Send, {{failed, _, _}, _} = Acc) ->
+%% has already failed.  Acc is {ok, Nonce, LastSent} or
+%% {{failed, Reason, Seq}, Nonce, LastSent}; LastSent is the sequence of
+%% the last message that went out.
+send_step(_MsgData, _AfterSeq, _Send, {{failed, _, _}, _, _} = Acc) ->
     Acc;
-send_step(MsgData, AfterSeq, Send, {ok, Nonce} = Acc) ->
+send_step(MsgData, AfterSeq, Send, {ok, Nonce, Last} = Acc) ->
     try message:decode(MsgData, false) of
         #message{sequence = Seq} when Seq > AfterSeq ->
             case Send(MsgData, Nonce) of
-                {ok, N}            -> {ok, N};
-                {{error, Why}, N}  -> {{failed, Why, Seq}, N}
+                {ok, N}            -> {ok, N, Seq};
+                {{error, Why}, N}  -> {{failed, Why, Seq}, N, Last}
             end;
         #message{} ->
             Acc
@@ -390,10 +456,11 @@ send_msg_data(MsgData, OutReqNo, Socket, Nonce, Key) ->
     Header = rpc_processor:create_header(Flags, size(SendData), OutReqNo),
     utils:send_data_checked(utils:combine(Header, SendData), Socket, Nonce, Key).
 
-%% Send a single-feed clock acknowledgment back to the peer after storing a message.
-%% This tells the peer we have the feed up to Seq and still want to receive more.
-send_clock_ack(FeedId, Seq, OutReqNo, Socket, Nonce, Key) ->
-    Ack = utils:encode_rec({[{FeedId, ebt_vc:encode_clock_int(true, true, Seq)}]}),
+%% A note acknowledging what we have stored: for each feed in Seqs, that we
+%% hold it up to that sequence and still want more.
+send_clock_note(Seqs, OutReqNo, Socket, Nonce, Key) ->
+    Ack = utils:encode_rec({[{FeedId, ebt_vc:encode_clock_int(true, true, Seq)}
+                             || FeedId := Seq <- Seqs]}),
     Flags = rpc_processor:create_flags(1, 0, 2),
     Header = rpc_processor:create_header(Flags, size(Ack), OutReqNo),
     utils:send_data(utils:combine(Header, Ack), Socket, Nonce, Key).
@@ -508,10 +575,61 @@ send_step_stops_at_first_failure_test() ->
                end
            end,
     Result = lists:foldl(fun(M, Acc) -> send_step(M, 2, Send, Acc) end,
-                         {ok, 0}, [Msg(S) || S <- lists:seq(1, 8)]),
-    ?assertEqual({{failed, timeout, 4}, 2}, Result),
+                         {ok, 0, 2}, [Msg(S) || S <- lists:seq(1, 8)]),
+    %% 3 went out, 4 failed
+    ?assertEqual({{failed, timeout, 4}, 2, 3}, Result),
     Sent = fun Loop(Acc) -> receive {sent, S} -> Loop([S | Acc]) after 0 -> lists:reverse(Acc) end end,
     ?assertEqual([3, 4], Sent([])).
+
+%% A note below what was sent recently is in flight; an old one, or one at
+%% or above what was sent, is believed.
+sent_floor_test() ->
+    F = <<"@f.ed25519">>,
+    erase({ebt_sent, F}),
+    ?assertEqual(5, sent_floor(F, 5, 1000)),
+    ok = mark_sent(F, 100, 5, 1000),
+    ?assertEqual(100, sent_floor(F, 5, 1000 + 59999)),
+    ?assertEqual(5, sent_floor(F, 5, 1000 + 60000)),
+    ?assertEqual(120, sent_floor(F, 120, 1000)),
+    %% nothing sent past the start: nothing recorded
+    ok = mark_sent(<<"@g.ed25519">>, 7, 7, 1000),
+    ?assertEqual(undefined, get({ebt_sent, <<"@g.ed25519">>})),
+    erase({ebt_sent, F}).
+
+%% Many stored messages, one note: the first at once, the rest held for
+%% ?ACK_MS and then sent together with each feed's highest sequence.
+acks_coalesce_test() ->
+    erase(ebt_acks), erase(ebt_acks_at),
+    {ok, L} = gen_tcp:listen(0, [binary, {active, false}]),
+    {ok, Port} = inet:port(L),
+    {ok, C} = gen_tcp:connect("localhost", Port, [binary, {active, false}]),
+    {ok, A} = gen_tcp:accept(L),
+    Notes = fun Recv(Acc) ->
+                    case gen_tcp:recv(A, 0, 200) of
+                        {ok, B} -> Recv(<<Acc/binary, B/binary>>);
+                        {error, timeout} -> notes(Acc)
+                    end
+            end,
+    ack_later(<<"@a">>, 1),
+    flush_acks(-1, {plain, C}, 0, key),
+    ?assertEqual([#{<<"@a">> => 1}], Notes(<<>>)),
+    [begin ack_later(<<"@a">>, S), flush_acks(-1, {plain, C}, 0, key) end
+     || S <- lists:seq(2, 50)],
+    ack_later(<<"@b">>, 7),
+    flush_acks(-1, {plain, C}, 0, key),
+    ?assertEqual([], Notes(<<>>)),
+    put(ebt_acks_at, now_ms() - ?ACK_MS),
+    flush_acks(-1, {plain, C}, 0, key),
+    ?assertEqual([#{<<"@a">> => 50, <<"@b">> => 7}], Notes(<<>>)),
+    [gen_tcp:close(S) || S <- [A, C, L]],
+    erase(ebt_acks), erase(ebt_acks_at).
+
+%% Decode the clock frames in Bin: [#{Feed => Seq}].
+notes(<<>>) -> [];
+notes(<<_Flags, Len:32, _Req:32/signed, Body:Len/binary, Rest/binary>>) ->
+    {Props} = utils:nat_decode(Body),
+    [maps:from_list([{F, element(3, ebt_vc:decode_clock_int(V))} || {F, V} <- Props])
+     | notes(Rest)].
 
 full_clock_test() ->
     config:start_link("test/ssb.cfg"),

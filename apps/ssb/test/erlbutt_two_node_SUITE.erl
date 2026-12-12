@@ -32,7 +32,8 @@
          two_node_archive_boundaries_test/1,
          two_node_adopts_floor_test/1,
          two_node_glimpse_offers_test/1,
-         two_node_stages_and_promotes_a_glimpse_test/1]).
+         two_node_stages_and_promotes_a_glimpse_test/1,
+         two_node_ebt_bulk_catch_up_test/1]).
 
 -include_lib("common_test/include/ct.hrl").
 -include_lib("eunit/include/eunit.hrl").
@@ -60,7 +61,8 @@ all() ->
      two_node_archive_boundaries_test,
      two_node_adopts_floor_test,
      two_node_glimpse_offers_test,
-     two_node_stages_and_promotes_a_glimpse_test].
+     two_node_stages_and_promotes_a_glimpse_test,
+     two_node_ebt_bulk_catch_up_test].
 
 init_per_suite(Config) ->
     %% peer:start/1 requires the calling node to be distributed.
@@ -762,6 +764,62 @@ plant_glimpse(Node, Statement) ->
 
 %% Make Node follow TargetId (post a contact on Node's own feed) and refresh
 %% the EBT replication set, so TargetId falls within Node's replication horizon.
+%% A catch-up of thousands of messages: all of them arrive, promptly, and
+%% each about once.
+%%
+%% Until December 2026 the receiver acked every message it stored, and the
+%% sender answered every ack with a fresh catch-up from that sequence.  The
+%% sender, busy sending, did not read the acks; after a couple of thousand
+%% the TCP buffers filled both ways and the connection deadlocked until the
+%% 30 s send timeout closed it (seen on a phone replicating a 13,000-message
+%% feed: bursts, then a minute of nothing, every ~2,000 messages).  Had it
+%% not deadlocked, the acks would have had the whole feed sent again once
+%% per message.
+two_node_ebt_bulk_catch_up_test(Config) ->
+    NodeA = ?config(node_a, Config),
+    NodeB = ?config(node_b, Config),
+    AId      = rpc:call(NodeA, keys, pub_key_disp, []),
+    AFeedPid = rpc:call(NodeA, utils, find_or_create_feed_pid, [AId]),
+    N = 5000,
+    Pad = binary:copy(~"x", 300),
+    ok = rpc:call(NodeA, lists, foreach,
+                  [fun(I) ->
+                           ok = ssb_feed:post_content(
+                                  AFeedPid, {[{~"type", ~"post"},
+                                              {~"text", <<(integer_to_binary(I))/binary, Pad/binary>>}]})
+                   end, lists:seq(1, N)]),
+    #message{sequence = SeqA} = rpc:call(NodeA, ssb_feed, fetch_last_msg, [AFeedPid]),
+    ok = follow_feed(NodeB, AId),
+    BFeedPidA = rpc:call(NodeB, utils, find_or_create_feed_pid, [AId]),
+    SeqB = fun() -> case rpc:call(NodeB, ssb_feed, fetch_last_msg, [BFeedPidA]) of
+                        #message{sequence = S} -> S;
+                        _ -> 0
+                    end
+           end,
+    Before = SeqB(),
+    ACurvePk = rpc:call(NodeA, base64, decode, [rpc:call(NodeA, keys, pub_key, [])]),
+    {ok, PeerPid} = rpc:call(NodeB, ssb_peer, start, ["localhost", ?PORT_A, ACurvePk]),
+    T0 = erlang:monotonic_time(millisecond),
+    rpc:call(NodeB, ssb_peer, request_ebt, [PeerPid]),
+    %% 20 s: well under the 30 s a deadlock costs
+    ?assert(wait_until(fun() -> SeqB() =:= SeqA end, 80)),
+    Ms = erlang:monotonic_time(millisecond) - T0,
+    %% let any resends that the acks set off arrive
+    timer:sleep(3000),
+    Recv = rpc:call(NodeB, erlang, apply,
+                    [fun() ->
+                             lists:sum([R || {links, L} <- [process_info(PeerPid, links)],
+                                             P <- L, is_port(P),
+                                             {ok, [{recv_oct, R}]} <- [inet:getstat(P, [recv_oct])]])
+                     end, []]),
+    New = SeqA - Before,
+    ct:pal("~w messages in ~w ms, ~w bytes received (~w per message)",
+           [New, Ms, Recv, Recv div max(1, New)]),
+    %% a message here is about 650 bytes on the wire; twice that would mean
+    %% a good share went twice
+    ?assert(Recv div max(1, New) < 1300),
+    rpc:call(NodeB, gen_server, stop, [PeerPid]).
+
 follow_feed(Node, TargetId) ->
     SelfId  = rpc:call(Node, keys, pub_key_disp, []),
     SelfPid = rpc:call(Node, utils, find_or_create_feed_pid, [SelfId]),
