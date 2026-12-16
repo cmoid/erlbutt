@@ -16,6 +16,8 @@ links back to the note behind it.
 | [feed-glimpses.md](feed-glimpses.md) | September 2026 | built | How a feed describes itself to peers at the edge of its graph, and promotion as a private pin. |
 | [git-over-ssb.md](git-over-ssb.md) | October 2026 | built as the [ssb_git](https://github.com/cmoid/ssb_git) plugin | Git repositories, pushes, issues and pull requests as SSB messages, compatible with the old git-ssb formats. |
 | [post-quantum.md](post-quantum.md) | December 2026 | proposal | Nothing yet. Surveys what a quantum computer breaks in SSB (signatures, SHS, private-box) and proposes an order: identity model, hybrid SHS, a PQ private format, then a PQ feed format with cross-signed succession. Also tests replacing enacl with OTP crypto: feasible, with a pure-Erlang secretbox and libsodium-matching Ed25519 checks. |
+| [bamboo-log.md](bamboo-log.md) | December 2026 | proposal | Nothing yet. `bamboo_log`, a standalone Erlang library for Bamboo logs: entry format, lipmaa links and certificate pools, out-of-order verification over a storage behaviour. No network, storage engine or payload format in it. |
+| [bushbaby.md](bushbaby.md) | December 2026 | proposal | Nothing yet. BushBaby (baby_ex/baobab_ex) as a protocol in erlbutt separate from SSB, on `bamboo_log`, with a SQLite store per clump. Not another network ID: BushBaby has its own handshake and wire protocol. Tested against a real baby_ex node. Appendix A keeps a deferred payload-withdrawal design. |
 
 Also here:
 
