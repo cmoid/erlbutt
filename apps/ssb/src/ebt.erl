@@ -20,7 +20,8 @@
          replicate_feed/1,
          refresh_repl_set/0,
          compute_repl_set/0,
-         handle_data/3]).
+         handle_data/3,
+         continue_data/2]).
 
 %% gen_server callbacks
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2,
@@ -41,6 +42,10 @@
 %% when a burst ends goes with the next anti-entropy clock (ssb_peer, every
 %% ?DEFAULT_EBT_ENTROPY_MS), which carries every feed anyway.
 -define(ACK_MS, 1000).
+
+%% How long one slice of a peer's clock may run before handing the rest
+%% back to the connection (see handle_clock/5).
+-define(CLOCK_SLICE_MS, 1000).
 
 %% A note below what this connection has already sent means the messages
 %% are still in flight, not that the peer is behind: for this long after
@@ -344,19 +349,79 @@ is_peer_error(_) -> false.
 %% The entry for our OWN feed is also the fork guard's evidence: the peer's
 %% sequence for it, ahead of ours, means the feed went on without this
 %% store (see own_feed).
+%%
+%% A clock is worked through in slices of ?CLOCK_SLICE_MS.  When a slice
+%% runs out with feeds left, the answer is {continue, Nonce, Cont}: the
+%% rpc_processor hands Cont to the connection, which queues it behind
+%% whatever has arrived meanwhile and passes it back to continue_data/2.
+%%
+%% It used to run the whole clock in one call.  The connection's ssb_peer
+%% waits on that call with a 45 s timeout, and on a pub a clock of some
+%% 1,500 feeds took longer: the peer crashed, the connection dropped, and
+%% the next clock started over.  A blobs.get on the same connection waited
+%% behind the clock and never got its answer, so blobs did not replicate
+%% from the pub at all.
+%%
+%% A clock that arrives while one is still being worked through joins it:
+%% its entries replace or add to those not yet done.  Without that, a peer
+%% whose anti-entropy clocks come faster than we get through them would
+%% start a new pass for each.
 handle_clock(ReqNo, {PeerClock}, Socket, Nonce, Key) ->
+    case join_clock(ReqNo, PeerClock) of
+        started -> clock_slice(ReqNo, Socket, Nonce, Key);
+        joined  -> Nonce
+    end.
+
+%% The rest of a clock that handle_clock/5 did not finish.
+continue_data({clock, ReqNo}, #ssb_conn{socket = Socket,
+                                        nonce = Nonce,
+                                        secret_box = Key}) ->
+    clock_slice(ReqNo, Socket, Nonce, Key).
+
+%% Note a clock as this connection's work in hand for ReqNo: `started` if
+%% there was none, `joined` if it went into one already under way.
+join_clock(ReqNo, PeerClock) ->
+    case get({ebt_clock, ReqNo}) of
+        undefined ->
+            put({ebt_clock, ReqNo}, {PeerClock, 0}),
+            started;
+        {Rest, Done} ->
+            Merged = maps:merge(maps:from_list(Rest), maps:from_list(PeerClock)),
+            put({ebt_clock, ReqNo}, {maps:to_list(Merged), Done}),
+            joined
+    end.
+
+clock_slice(ReqNo, Socket, Nonce, Key) ->
     Self = keys:pub_key_disp(),
-    {NewNonce, Cnt} =
-    lists:foldl(fun({FeedId, EncodedInt}, {NonceAcc, Fc}) ->
-                        check_feed_cnt(Fc),
-                        {Rep, Rec, PeerSeq} = ebt_vc:decode_clock_int(EncodedInt),
-                        FeedId =:= Self andalso own_feed:peer_note({Rep, PeerSeq}),
-                        %%?SSB_DEBUG("EBT: decode vector to ~p for feed ~p ~n", [{Rep, Rec, PeerSeq},
-                        %%    {FeedId, EncodedInt}]),
-                        {send_feed_msgs_after(FeedId, {Rep, Rec,PeerSeq}, -ReqNo, Socket, NonceAcc, Key), Fc + 1}
-                end, {Nonce, 0}, PeerClock),
-    ?SSB_INFO("EBT: handle_clock: processed ~p clocks ~n", [Cnt]),
-    NewNonce.
+    Step = fun({FeedId, EncodedInt}, N) ->
+                   {Rep, Rec, PeerSeq} = ebt_vc:decode_clock_int(EncodedInt),
+                   FeedId =:= Self andalso own_feed:peer_note({Rep, PeerSeq}),
+                   send_feed_msgs_after(FeedId, {Rep, Rec, PeerSeq}, -ReqNo,
+                                        Socket, N, Key)
+           end,
+    run_slice(ReqNo, now_ms() + ?CLOCK_SLICE_MS, fun now_ms/0, Step, Nonce).
+
+%% Apply Step to the clock entries in hand for ReqNo until they run out or
+%% Now() reaches Deadline, and always to at least one.  What is left stays
+%% in hand and the answer says to come back for it.
+run_slice(ReqNo, Deadline, Now, Step, Nonce) ->
+    {Feeds, Done} = get({ebt_clock, ReqNo}),
+    run_slice(ReqNo, Feeds, Done, Deadline, Now, Step, Nonce).
+
+run_slice(ReqNo, [], Done, _Deadline, _Now, _Step, Nonce) ->
+    erase({ebt_clock, ReqNo}),
+    ?SSB_INFO("EBT: handle_clock: processed ~p clocks ~n", [Done]),
+    Nonce;
+run_slice(ReqNo, [Entry | Rest], Done, Deadline, Now, Step, Nonce) ->
+    check_feed_cnt(Done),
+    NewNonce = Step(Entry, Nonce),
+    case Rest =/= [] andalso Now() >= Deadline of
+        true ->
+            put({ebt_clock, ReqNo}, {Rest, Done + 1}),
+            {continue, NewNonce, {clock, ReqNo}};
+        false ->
+            run_slice(ReqNo, Rest, Done + 1, Deadline, Now, Step, NewNonce)
+    end.
 
 send_feed_msgs_after(_, {false, _, _}, _, _, Nonce, _) -> Nonce;
 
@@ -855,5 +920,41 @@ busy_peer_is_not_a_symptom_test() ->
     Pid = self(),
     ?assertEqual(#{}, note(Pid, unknown, ?QUIET_GRACE_MS * 10,
                            #{Pid => {0, false}}, #{})).
+
+
+%% A clock longer than one slice stops at the deadline with the rest in
+%% hand, picks up where it stopped, and is forgotten once done.
+clock_runs_in_slices_test() ->
+    erase(),
+    put(tick, 0),
+    Now = fun() -> T = get(tick) + 400, put(tick, T), T end,
+    Step = fun({F, _}, N) -> [F | N] end,
+    started = join_clock(7, [{a, 1}, {b, 1}, {c, 1}, {d, 1}]),
+    %% 400 then 800 are short of 1000; the third feed's tick reaches it.
+    ?assertEqual({continue, [c, b, a], {clock, 7}},
+                 run_slice(7, 1000, Now, Step, [])),
+    ?assertEqual({[{d, 1}], 3}, get({ebt_clock, 7})),
+    ?assertEqual([d, c, b, a], run_slice(7, 999999, Now, Step, [c, b, a])),
+    ?assertEqual(undefined, get({ebt_clock, 7})).
+
+%% A slice that starts past its deadline still does one feed, so a busy
+%% connection cannot stall a clock for ever.
+slice_always_makes_progress_test() ->
+    erase(),
+    started = join_clock(7, [{a, 1}, {b, 1}]),
+    ?assertMatch({continue, [a], _},
+                 run_slice(7, 0, fun() -> 1 end, fun({F, _}, N) -> [F | N] end, [])).
+
+%% A clock arriving mid-pass joins it rather than starting another: its
+%% entries win over those not yet done, and new feeds are added.
+clock_mid_pass_joins_test() ->
+    erase(),
+    started = join_clock(7, [{a, 1}, {b, 1}]),
+    put({ebt_clock, 7}, {[{b, 1}], 1}),
+    joined = join_clock(7, [{b, 5}, {c, 2}]),
+    {Rest, 1} = get({ebt_clock, 7}),
+    ?assertEqual([{b, 5}, {c, 2}], lists:sort(Rest)),
+    %% another stream's clock is its own
+    started = join_clock(9, [{a, 1}]).
 
 -endif.

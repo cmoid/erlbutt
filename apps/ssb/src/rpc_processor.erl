@@ -19,6 +19,7 @@
 %% API
 -export([start_link/0,
          process/3,
+         continue/5,
          register_stream/3,
          set_remote_pk/2,
          set_owner/2,
@@ -37,6 +38,11 @@ start_link() ->
 %% Pid is the per-connection rpc_processor started by ssb_peer.
 process(Pid, {Header, Body}, Connection) ->
     gen_server:call(Pid, {rpc_process, {Header, Body}, Connection}, 45000).
+
+%% Go on with work that Module:handle_data/3 handed back unfinished on
+%% stream ReqNo; answers as process/3 does.
+continue(Pid, ReqNo, Module, Cont, Connection) ->
+    gen_server:call(Pid, {rpc_continue, ReqNo, Module, Cont, Connection}, 45000).
 
 %% Register a duplex stream so that subsequent messages on ReqNo are
 %% routed to Module:handle_data/3.  Used by the client-side peer to
@@ -110,6 +116,16 @@ handle_call({set_owner, OwnerPid}, _From,
     ets:insert(Calls, {owner, OwnerPid}),
     {reply, ok, State};
 
+%% The stream may have ended since the work was handed back; then the
+%% rest is dropped.
+handle_call({rpc_continue, ReqNo, Mod, Cont, #ssb_conn{nonce = Nonce} = Conn},
+            _From, #rpc_state{calls = Calls} = State) ->
+    Reply = case ets:lookup(Calls, ReqNo) of
+                [{ReqNo, Mod}] -> continued(ReqNo, Mod, Mod:continue_data(Cont, Conn));
+                _              -> {Nonce, none}
+            end,
+    {reply, Reply, State};
+
 handle_call({rpc_process, {Header, Body}, #ssb_conn{
                                             socket = Socket,
                                             nonce = Nonce,
@@ -179,11 +195,15 @@ rpc_frame(HasSeen, ReqNo, Header, Body,
             {NewNonce, none};
         [{ReqNo, Mod}] ->
             ?SSB_DEBUG("Stream continuation for req: ~p with body: ~p ~n", [ReqNo, Body]),
-            NewNonce = Mod:handle_data(ReqNo, Body, Conn),
-            {NewNonce, none};
+            continued(ReqNo, Mod, Mod:handle_data(ReqNo, Body, Conn));
         [] ->
             dispatch(Calls, ReqNo, Body, Socket, Nonce, SecretBoxKey)
     end.
+
+%% A handler that stopped part way answers {continue, Nonce, Cont}; the
+%% connection is told, and calls continue/5 when its turn comes round.
+continued(ReqNo, Mod, {continue, Nonce, Cont}) -> {Nonce, {continue, ReqNo, Mod, Cont}};
+continued(_ReqNo, _Mod, Nonce)                 -> {Nonce, none}.
 
 handle_cast(_Msg, State) ->
     {noreply, State}.

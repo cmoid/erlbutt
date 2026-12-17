@@ -609,6 +609,14 @@ handle_info({room_event, _Kind, _FeedId}, State) ->
 
 %% The same peer connected to us again (peer_registry:register_inbound/2):
 %% it has given up on this connection, so we do too.
+handle_info({rpc_continue, ReqNo, Mod, Cont}, #sbox_state{rpc_proc = RpcProc} = State) ->
+    {Nonce, Resp} = rpc_processor:continue(RpcProc, ReqNo, Mod, Cont, conn(State)),
+    case Resp of
+        {continue, _, _, _} -> continue_later(Resp);
+        _                   -> ok
+    end,
+    {noreply, State#sbox_state{enc_nonce = Nonce}};
+
 handle_info({superseded, _NewPid}, State) ->
     {stop, normal, State};
 
@@ -958,12 +966,8 @@ unbox_and_parse(BoxData, #sbox_state{dec_sbox_key = DecBoxKey,
             end
     end.
 
-rpc_parse(Data, #sbox_state{socket = Socket,
-                            enc_nonce = EncNonce,
-                            enc_sbox_key = EncBoxKey,
+rpc_parse(Data, #sbox_state{enc_nonce = EncNonce,
                             rpc_proc = RpcProc,
-                            our_wants_req = OurWantsReq,
-                            remote_wants_req = RemoteWantsReq,
                             response = Response} = State) ->
 
     Parsed = rpc_parse:parse(Data),
@@ -976,14 +980,7 @@ rpc_parse(Data, #sbox_state{socket = Socket,
                 {complete, <<>>, EncNonce, Response};
             {complete, {Header, Body}, Rest} ->
                 {ProcEncNonce, Resp} =
-                    rpc_processor:process(RpcProc,
-                                          {Header, Body},
-                                          #ssb_conn{
-                                             socket = Socket,
-                                             nonce = EncNonce,
-                                             secret_box = EncBoxKey,
-                                             our_wants_req = OurWantsReq,
-                                             remote_wants_req = RemoteWantsReq}),
+                    rpc_processor:process(RpcProc, {Header, Body}, conn(State)),
                 ?SSB_DEBUG("The rpc call returned ~p ~n",[Resp]),
                 {complete, Rest, ProcEncNonce, Resp}
         end,
@@ -1012,6 +1009,9 @@ rpc_parse(Data, #sbox_state{socket = Socket,
                                          ebt_out_req = -ReqNo,
                                          ebt_entropy_ref = schedule_ebt_entropy()}
             end;
+        {continue, _, _, _} = Cont ->
+            continue_later(Cont),
+            NewState0;
         {attendants_stream, ReqNo} ->
             %% Peer opened room.attendants; subscribe so future join/leave
             %% events are pushed on -ReqNo from our handle_info.
@@ -1031,6 +1031,25 @@ rpc_parse(Data, #sbox_state{socket = Socket,
         _ ->
             NewState
     end.
+
+%% What rpc_processor needs to answer on this connection.
+conn(#sbox_state{socket = Socket,
+                 enc_nonce = EncNonce,
+                 enc_sbox_key = EncBoxKey,
+                 our_wants_req = OurWantsReq,
+                 remote_wants_req = RemoteWantsReq}) ->
+    #ssb_conn{socket = Socket,
+              nonce = EncNonce,
+              secret_box = EncBoxKey,
+              our_wants_req = OurWantsReq,
+              remote_wants_req = RemoteWantsReq}.
+
+%% Work a stream handler handed back unfinished goes to the back of the
+%% mailbox, so frames that arrived meanwhile (a blobs.get, the peer's
+%% messages and acks) are handled before the next slice.
+continue_later({continue, ReqNo, Mod, Cont}) ->
+    self() ! {rpc_continue, ReqNo, Mod, Cont},
+    ok.
 
 network_error(Reason, State) ->
     ?SSB_ERROR("Network error ~p ~n",[Reason]),
