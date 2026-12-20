@@ -404,9 +404,16 @@ clock_slice(ReqNo, Socket, Nonce, Key) ->
 %% Apply Step to the clock entries in hand for ReqNo until they run out or
 %% Now() reaches Deadline, and always to at least one.  What is left stays
 %% in hand and the answer says to come back for it.
+%%
+%% Nothing in hand means the continuation is stale (the clock was finished
+%% by another pass): there is nothing to do.
 run_slice(ReqNo, Deadline, Now, Step, Nonce) ->
-    {Feeds, Done} = get({ebt_clock, ReqNo}),
-    run_slice(ReqNo, Feeds, Done, Deadline, Now, Step, Nonce).
+    case get({ebt_clock, ReqNo}) of
+        undefined ->
+            Nonce;
+        {Feeds, Done} ->
+            run_slice(ReqNo, Feeds, Done, Deadline, Now, Step, Nonce)
+    end.
 
 run_slice(ReqNo, [], Done, _Deadline, _Now, _Step, Nonce) ->
     erase({ebt_clock, ReqNo}),
@@ -956,5 +963,12 @@ clock_mid_pass_joins_test() ->
     ?assertEqual([{b, 5}, {c, 2}], lists:sort(Rest)),
     %% another stream's clock is its own
     started = join_clock(9, [{a, 1}]).
+
+%% A continuation that arrives after its clock is done (a second one, as a
+%% stale connection response once queued) does nothing and does not crash.
+stale_continuation_is_harmless_test() ->
+    erase(),
+    Step = fun(_, _) -> error(must_not_run) end,
+    ?assertEqual(nonce, run_slice(7, 999999, fun() -> 0 end, Step, nonce)).
 
 -endif.

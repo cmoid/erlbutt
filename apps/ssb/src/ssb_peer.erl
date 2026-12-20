@@ -966,18 +966,22 @@ unbox_and_parse(BoxData, #sbox_state{dec_sbox_key = DecBoxKey,
             end
     end.
 
+%% Resp is what processing THIS frame asks of the connection.  It must not
+%% carry over to a parse that processed no frame (a partial frame, an end
+%% frame): the old answer was acted on again, and a {continue, ...} acted on
+%% twice started a second pass over a clock the first had already finished
+%% and erased (badmatch in ebt:run_slice/5, Dec 17).
 rpc_parse(Data, #sbox_state{enc_nonce = EncNonce,
-                            rpc_proc = RpcProc,
-                            response = Response} = State) ->
+                            rpc_proc = RpcProc} = State) ->
 
     Parsed = rpc_parse:parse(Data),
     {Status, NewRpcLeftOver, NewEncNonce, NewResponse} =
         case Parsed of
             {partial, nil, Rest} ->
-                {partial, Rest, EncNonce, Response};
+                {partial, Rest, EncNonce, none};
             {complete, ?RPC_END, <<>>} ->
                 ?SSB_DEBUG("The rpc call has ended ~n",[]),
-                {complete, <<>>, EncNonce, Response};
+                {complete, <<>>, EncNonce, none};
             {complete, {Header, Body}, Rest} ->
                 {ProcEncNonce, Resp} =
                     rpc_processor:process(RpcProc, {Header, Body}, conn(State)),
