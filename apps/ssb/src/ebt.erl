@@ -391,19 +391,33 @@ join_clock(ReqNo, PeerClock) ->
             joined
     end.
 
+%% An entry is the peer's {FeedId, EncodedInt}, or {FeedId, {resume, Seq}}
+%% for a feed whose catch-up a slice stopped part way through, Seq being
+%% the last message sent.  A resume is not the peer's word, so it is not
+%% evidence for the fork guard.
 clock_slice(ReqNo, Socket, Nonce, Key) ->
     Self = keys:pub_key_disp(),
-    Step = fun({FeedId, EncodedInt}, N) ->
+    Deadline = now_ms() + ?CLOCK_SLICE_MS,
+    Step = fun({FeedId, {resume, Seq}}, N) ->
+                   send_feed_msgs_after(FeedId, {true, true, Seq}, -ReqNo,
+                                        Socket, N, Key, Deadline);
+              ({FeedId, EncodedInt}, N) ->
                    {Rep, Rec, PeerSeq} = ebt_vc:decode_clock_int(EncodedInt),
                    FeedId =:= Self andalso own_feed:peer_note({Rep, PeerSeq}),
                    send_feed_msgs_after(FeedId, {Rep, Rec, PeerSeq}, -ReqNo,
-                                        Socket, N, Key)
+                                        Socket, N, Key, Deadline)
            end,
-    run_slice(ReqNo, now_ms() + ?CLOCK_SLICE_MS, fun now_ms/0, Step, Nonce).
+    run_slice(ReqNo, Deadline, fun now_ms/0, Step, Nonce).
 
 %% Apply Step to the clock entries in hand for ReqNo until they run out or
 %% Now() reaches Deadline, and always to at least one.  What is left stays
 %% in hand and the answer says to come back for it.
+%%
+%% Step answers the new nonce, or {more, Nonce, Entry} when it stopped at
+%% the deadline part way through one feed: Entry, the rest of that feed,
+%% goes back at the front.  Without that a single feed was one step, and a
+%% catch-up of thousands of messages to a slow reader ran past ssb_peer's
+%% 45 s call timeout on its own (pub error.log, Dec 20).
 %%
 %% Nothing in hand means the continuation is stale (the clock was finished
 %% by another pass): there is nothing to do.
@@ -421,7 +435,15 @@ run_slice(ReqNo, [], Done, _Deadline, _Now, _Step, Nonce) ->
     Nonce;
 run_slice(ReqNo, [Entry | Rest], Done, Deadline, Now, Step, Nonce) ->
     check_feed_cnt(Done),
-    NewNonce = Step(Entry, Nonce),
+    case Step(Entry, Nonce) of
+        {more, NewNonce, Left} ->
+            put({ebt_clock, ReqNo}, {[Left | Rest], Done}),
+            {continue, NewNonce, {clock, ReqNo}};
+        NewNonce ->
+            slice_next(ReqNo, Rest, Done, Deadline, Now, Step, NewNonce)
+    end.
+
+slice_next(ReqNo, Rest, Done, Deadline, Now, Step, NewNonce) ->
     case Rest =/= [] andalso Now() >= Deadline of
         true ->
             put({ebt_clock, ReqNo}, {Rest, Done + 1}),
@@ -430,20 +452,22 @@ run_slice(ReqNo, [Entry | Rest], Done, Deadline, Now, Step, Nonce) ->
             run_slice(ReqNo, Rest, Done + 1, Deadline, Now, Step, NewNonce)
     end.
 
-send_feed_msgs_after(_, {false, _, _}, _, _, Nonce, _) -> Nonce;
+send_feed_msgs_after(_, {false, _, _}, _, _, Nonce, _, _) -> Nonce;
 
-send_feed_msgs_after(_, {true, false, _}, _, _, Nonce, _) -> Nonce;
+send_feed_msgs_after(_, {true, false, _}, _, _, Nonce, _, _) -> Nonce;
 
 %% Iterate through a feed and send all messages with sequence > AfterSeq.
 %% Each message is re-encoded: only the "value" field is sent, not the full
 %% {key, value, timestamp} envelope stored on disk.
-send_feed_msgs_after(FeedId, {true, true, AfterSeq}, OutReqNo, Socket, Nonce, Key) ->
+send_feed_msgs_after(FeedId, {true, true, AfterSeq}, OutReqNo, Socket, Nonce, Key,
+                     Deadline) ->
     case replicate_feed(FeedId) of
         false -> Nonce;
-        true  -> send_feed_msgs_after_ok(FeedId, AfterSeq, OutReqNo, Socket, Nonce, Key)
+        true  -> send_feed_msgs_after_ok(FeedId, AfterSeq, OutReqNo, Socket, Nonce,
+                                         Key, Deadline)
     end.
 
-send_feed_msgs_after_ok(FeedId, PeerSeq, OutReqNo, Socket, Nonce, Key) ->
+send_feed_msgs_after_ok(FeedId, PeerSeq, OutReqNo, Socket, Nonce, Key, Deadline) ->
     Pid = utils:find_or_create_feed_pid(FeedId),
     AfterSeq = sent_floor(FeedId, PeerSeq, now_ms()),
     case Pid of
@@ -452,7 +476,7 @@ send_feed_msgs_after_ok(FeedId, PeerSeq, OutReqNo, Socket, Nonce, Key) ->
         _ ->
             case ssb_feed:servable_from(Pid, AfterSeq) of
                 true            -> send_from(FeedId, Pid, AfterSeq, OutReqNo,
-                                             Socket, Nonce, Key);
+                                             Socket, Nonce, Key, Deadline);
                 {false, Lowest} -> refuse(FeedId, AfterSeq, Lowest, Nonce)
             end
     end.
@@ -526,32 +550,47 @@ refuse(FeedId, AfterSeq, Lowest, Nonce) ->
 %% sent.  It used to carry on through the whole feed, boxing thousands of
 %% messages for a socket that was already closed while every other user
 %% of the feed waited.
-send_from(FeedId, Pid, AfterSeq, OutReqNo, Socket, Nonce, Key) ->
+%%
+%% Past Deadline the catch-up stops the same way, after at least one
+%% message, and answers {more, Nonce, {FeedId, {resume, LastSent}}} for
+%% run_slice/7 to come back to.  (The fold is not thrown out of: the log's
+%% file would be left open in this long-lived process.)
+send_from(FeedId, Pid, AfterSeq, OutReqNo, Socket, Nonce, Key, Deadline) ->
     Send = fun(MsgData, N) -> send_msg_data(MsgData, OutReqNo, Socket, N, Key) end,
+    Stop = fun() -> now_ms() >= Deadline end,
     {Result, NewNonce, Last} =
         ssb_feed:fold_servable(FeedId, Pid, AfterSeq,
-                               fun(MsgData, Acc) -> send_step(MsgData, AfterSeq, Send, Acc) end,
+                               fun(MsgData, Acc) ->
+                                       send_step(MsgData, AfterSeq, Send, Stop, Acc)
+                               end,
                                {ok, Nonce, AfterSeq}),
     mark_sent(FeedId, Last, AfterSeq, now_ms()),
     case Result of
-        ok -> ok;
+        ok ->
+            NewNonce;
+        stopped ->
+            {more, NewNonce, {FeedId, {resume, Last}}};
         {failed, Reason, Seq} ->
             ?SSB_INFO("EBT: stopped sending ~s to the peer at seq ~p: ~p~n",
-                      [FeedId, Seq, Reason])
-    end,
-    NewNonce.
+                      [FeedId, Seq, Reason]),
+            NewNonce
+    end.
 
 %% One message of a catch-up: send it if the peer lacks it, unless a send
-%% has already failed.  Acc is {ok, Nonce, LastSent} or
-%% {{failed, Reason, Seq}, Nonce, LastSent}; LastSent is the sequence of
-%% the last message that went out.
-send_step(_MsgData, _AfterSeq, _Send, {{failed, _, _}, _, _} = Acc) ->
+%% has already failed or the slice is out of time.  Acc is
+%% {ok | stopped | {failed, Reason, Seq}, Nonce, LastSent}; LastSent is the
+%% sequence of the last message that went out.  `stopped` is only reached
+%% once a message has been sent, so every slice makes progress.
+send_step(_MsgData, _AfterSeq, _Send, _Stop, {{failed, _, _}, _, _} = Acc) ->
     Acc;
-send_step(MsgData, AfterSeq, Send, {ok, Nonce, Last} = Acc) ->
+send_step(_MsgData, _AfterSeq, _Send, _Stop, {stopped, _, _} = Acc) ->
+    Acc;
+send_step(MsgData, AfterSeq, Send, Stop, {ok, Nonce, Last} = Acc) ->
     try message:decode(MsgData, false) of
         #message{sequence = Seq} when Seq > AfterSeq ->
             case Send(MsgData, Nonce) of
-                {ok, N}            -> {ok, N, Seq};
+                {ok, N}            -> {case Stop() of true -> stopped; false -> ok end,
+                                       N, Seq};
                 {{error, Why}, N}  -> {{failed, Why, Seq}, N, Last}
             end;
         #message{} ->
@@ -694,12 +733,53 @@ send_step_stops_at_first_failure_test() ->
                    _ -> {ok, N + 1}
                end
            end,
-    Result = lists:foldl(fun(M, Acc) -> send_step(M, 2, Send, Acc) end,
+    Never = fun() -> false end,
+    Result = lists:foldl(fun(M, Acc) -> send_step(M, 2, Send, Never, Acc) end,
                          {ok, 0, 2}, [Msg(S) || S <- lists:seq(1, 8)]),
     %% 3 went out, 4 failed
     ?assertEqual({{failed, timeout, 4}, 2, 3}, Result),
     Sent = fun Loop(Acc) -> receive {sent, S} -> Loop([S | Acc]) after 0 -> lists:reverse(Acc) end end,
     ?assertEqual([3, 4], Sent([])).
+
+%% Out of time, a catch-up stops after the message in hand and says where
+%% it got to; it never stops before sending one, and messages the peer has
+%% do not count as progress.
+send_step_stops_at_deadline_test() ->
+    Msg = fun(Seq) ->
+              message:encode(#message{id = <<"%m", (integer_to_binary(Seq))/binary>>,
+                                      previous = nil, author = <<"@a.ed25519">>,
+                                      sequence = Seq, timestamp = 1, hash = ~"sha256",
+                                      content = {[{~"type", ~"t"}]},
+                                      signature = ~"sig", received = 1, swapped = false})
+          end,
+    Send = fun(_Data, N) -> {ok, N + 1} end,
+    Always = fun() -> true end,
+    Run = fun(Stop) -> lists:foldl(fun(M, Acc) -> send_step(M, 2, Send, Stop, Acc) end,
+                                   {ok, 0, 2}, [Msg(S) || S <- lists:seq(1, 8)])
+          end,
+    ?assertEqual({stopped, 1, 3}, Run(Always)),
+    %% time runs out after the third send
+    put(sends, 0),
+    AfterThree = fun() -> N = get(sends) + 1, put(sends, N), N >= 3 end,
+    ?assertEqual({stopped, 3, 5}, Run(AfterThree)),
+    ?assertEqual({ok, 6, 8}, Run(fun() -> false end)).
+
+%% A step that stops part way through a feed puts the rest of that feed
+%% back at the front and comes back for it, before the feeds after it.
+slice_resumes_a_feed_cut_short_test() ->
+    erase(),
+    started = join_clock(7, [{a, 1}, {b, 1}]),
+    Step = fun({a, 1}, N) -> {more, N + 1, {a, {resume, 40}}};
+              ({F, _}, N) -> put({did, F}, true), N + 1
+           end,
+    ?assertEqual({continue, 1, {clock, 7}},
+                 run_slice(7, 999999, fun() -> 0 end, Step, 0)),
+    ?assertEqual({[{a, {resume, 40}}, {b, 1}], 0}, get({ebt_clock, 7})),
+    ?assertEqual(undefined, get({did, b})),
+    %% the peer's own note for a feed wins over a resume of it
+    joined = join_clock(7, [{a, 50}]),
+    {Rest, 0} = get({ebt_clock, 7}),
+    ?assertEqual([{a, 50}, {b, 1}], lists:sort(Rest)).
 
 %% While the set is replaced over and over, a feed in every version of it
 %% is never reported missing.

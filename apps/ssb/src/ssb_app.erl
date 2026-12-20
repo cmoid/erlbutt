@@ -7,7 +7,7 @@
 -behaviour(application).
 
 %% Application callbacks
--export([start/2, stop/1]).
+-export([start/2, prep_stop/1, stop/1]).
 
 -include_lib("ssb/include/ssb.hrl").
 
@@ -133,6 +133,19 @@ same_dir(A, B) ->
          {ok, #file_info{major_device = D, inode = I}}} -> true;
         _ -> false
     end.
+
+%% Before the supervision tree goes: end the connections.  They are not
+%% in it (inbound ones are ranch's, outbound ones are started unlinked by
+%% peer_dialer), so they used to outlive keys and the feed processes and
+%% each one crashed on the way down — noproc on keys, {shutdown, ...} from
+%% a feed it was mid-call to — burying a stop in crash reports (pub
+%% error.log, Dec 20).
+prep_stop(State) ->
+    catch ranch:stop_listener(erlbutt_listener),
+    catch ranch:stop_listener(erlbutt_local),
+    Peers = try peer_registry:all() catch _:_ -> [] end,
+    [exit(Pid, shutdown) || {_, Pid} <- Peers, is_pid(Pid)],
+    State.
 
 stop(_State) ->
     %% ranch deletes the socket file when the listener goes.
