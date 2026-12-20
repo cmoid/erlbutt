@@ -232,7 +232,8 @@ room_privacy() ->
 %% The local socket's path, or undefined (the default: no local socket).
 %% {local_socket, Path} in ssb.cfg, or app env local_socket (the cfg file
 %% wins); a relative path is under the data directory, so
-%% {local_socket, "erlbutt.sock"} puts it beside the store.
+%% {local_socket, "erlbutt.sock"} puts it beside the store, and "" means
+%% none.  Prod releases ship "erlbutt.sock" (config/prod.vars).
 local_socket() ->
     (get_config())#config.local_socket.
 
@@ -314,11 +315,20 @@ init([Config]) ->
     ok = filelib:ensure_dir(Cfg#config.blob_loc),
     {ok, publish(Cfg)}.
 
+%% The release's ssb.cfg.  Its template renders every variable, so a
+%% setting a build leaves empty (local_socket in development builds) means
+%% "not set here", not "off": app env set by whatever embeds the node still
+%% applies.  An empty value in <data>/ssb.cfg does mean off.
 load_if_present(File, Cfg) ->
     case filelib:is_file(File) of
-        true  -> load_and_parse(File, Cfg);
+        true  ->
+            {ok, Terms} = file:consult(File),
+            parse_terms(release_terms(Terms), Cfg);
         false -> Cfg
     end.
+
+release_terms(Terms) ->
+    [T || T <- Terms, T =/= {local_socket, ""}, T =/= {local_socket, <<>>}].
 
 %% <data>/ssb.cfg: the operator's settings.
 %%
@@ -539,8 +549,13 @@ parse({room, Bool}, Cfg) when is_boolean(Bool) ->
 parse({room_name, Name}, Cfg) when is_binary(Name) ->
     Cfg#config{room_name = Name};
 
+%% An empty path means no socket, so a user's ssb.cfg can turn off one the
+%% release's ssb.cfg turns on (in the release's own file it means unset:
+%% release_terms/1).
+parse({local_socket, Path}, Cfg) when Path =:= ""; Path =:= <<>> ->
+    Cfg#config{local_socket = undefined};
 parse({local_socket, Path}, #config{repo_loc = RepoLoc} = Cfg)
-  when is_list(Path), Path =/= ""; is_binary(Path), Path =/= <<>> ->
+  when is_list(Path); is_binary(Path) ->
     Cfg#config{local_socket = filename:absname(Path, RepoLoc)};
 
 parse({room_privacy, Privacy}, Cfg)
@@ -618,6 +633,44 @@ unreadable_overrides_are_ignored_test() ->
         ?assert(config:dialer_enabled()),
         gen_server:stop(config)
     after
+        cleanup_home(Home)
+    end.
+
+%% local_socket as the release's ssb.cfg renders it.  A dev build's "" is
+%% "not set": app env (an embedding app's) still applies.  A prod build's
+%% relative path lands in the data directory.  In the user's ssb.cfg, ""
+%% turns off what the release turned on.
+local_socket_layers_test() ->
+    Home = fresh_home(),
+    Data = filename:join(Home, ".ssberl"),
+    RelCfg = filename:join(Home, "release-ssb.cfg"),
+    UserCfg = filename:join(Data, "ssb.cfg"),
+    Start = fun(RelTerm, UserTerms) ->
+                    ok = file:write_file(RelCfg, io_lib:format("~p.~n", [RelTerm])),
+                    ok = filelib:ensure_dir(UserCfg),
+                    ok = file:write_file(UserCfg,
+                                         [io_lib:format("~p.~n", [T]) || T <- UserTerms]),
+                    {ok, _} = config:start_link(RelCfg),
+                    Sock = config:local_socket(),
+                    gen_server:stop(config),
+                    Sock
+            end,
+    try
+        ?assertEqual(undefined, Start({local_socket, ""}, [])),
+
+        application:set_env(ssb, local_socket, "/tmp/embedded.sock"),
+        ?assertEqual(<<"/tmp/embedded.sock">>,
+                     iolist_to_binary(Start({local_socket, ""}, []))),
+        application:unset_env(ssb, local_socket),
+
+        ?assertEqual(filename:join(Data, "erlbutt.sock"),
+                     binary_to_list(iolist_to_binary(
+                                      Start({local_socket, "erlbutt.sock"}, [])))),
+
+        ?assertEqual(undefined, Start({local_socket, "erlbutt.sock"},
+                                      [{local_socket, ""}]))
+    after
+        application:unset_env(ssb, local_socket),
         cleanup_home(Home)
     end.
 

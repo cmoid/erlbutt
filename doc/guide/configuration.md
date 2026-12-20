@@ -51,6 +51,7 @@ Settings
 | `pin_archives` | `false` | Fetch and keep the archive blob behind every boundary, for feeds you replicate. Off on a personal node (it downloads the history archiving lets you skip); worth turning on for a pub with the disk, so somebody keeps that history reachable. |
 | `glimpses` | `true` | Ask peers about feeds just beyond your follow graph. See [glimpses](../architecture/feeds-archives-glimpses.md#glimpses-and-pins). |
 | `plugins` | `all` | Which plugins to start: `all`, a list such as `[ssb_git]`, or `[]` for none. |
+| `local_socket` | `"erlbutt.sock"` (releases); none (development builds) | A Unix socket for the node's owner: muxrpc with no handshake, for local clients and tools. A relative path is under the data directory, so releases open `~/.ssberl/erlbutt.sock`. `""` turns it off. See below. |
 | `room` | `false` | Act as an SSB room (a connection relay). |
 | `room_name` | `<<"erlbutt room">>` | The room's name, as an Erlang binary. |
 | `room_privacy` | `open` | `open`, `community` or `restricted`; the last two admit only members, who join with a room invite. |
@@ -63,6 +64,15 @@ yet — add `{peer_dialer, false}.` to `~/.ssberl/ssb.cfg`. Because
 `overrides.cfg` is read last, the runtime switch wins over both:
 a dialer turned off with `admin.dialer.disable` stays off whatever
 `ssb.cfg` says, until `admin.dialer.enable`, and the other way round.
+
+**The local socket.** A client on the same machine can talk to the node
+over a Unix socket instead of port 8008, with no secret-handshake and no
+box-stream, and it gets owner access. That is safe only because the
+socket is protected by the file system: the node creates it with mode
+`0600`, so only the account that runs the node can connect. It is never
+a TCP port. A socket left behind by a node that crashed is removed at
+the next start. To run without one, add `{local_socket, ""}.` to
+`~/.ssberl/ssb.cfg`; to put it somewhere else, give an absolute path.
 
 Environment variables
 ---------------------
