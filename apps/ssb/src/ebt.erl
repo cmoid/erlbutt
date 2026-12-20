@@ -46,6 +46,13 @@
 %% How long one slice of a peer's clock may run before handing the rest
 %% back to the connection (see handle_clock/5).
 -define(CLOCK_SLICE_MS, 1000).
+%% How long one feed's catch-up may go on sending before it stops and
+%% comes back (see send_from/7).  Counted from its first send, not from the
+%% start of the clock slice: reaching the first unsent message means
+%% reading and decoding everything the peer already has, and on a big feed
+%% that alone used up a 1 s slice.  Well under ssb_peer's 45 s call timeout,
+%% with room for one send that runs to the 30 s send timeout.
+-define(FEED_SEND_MS, 5000).
 
 %% A note below what this connection has already sent means the messages
 %% are still in flight, not that the peer is behind: for this long after
@@ -400,12 +407,12 @@ clock_slice(ReqNo, Socket, Nonce, Key) ->
     Deadline = now_ms() + ?CLOCK_SLICE_MS,
     Step = fun({FeedId, {resume, Seq}}, N) ->
                    send_feed_msgs_after(FeedId, {true, true, Seq}, -ReqNo,
-                                        Socket, N, Key, Deadline);
+                                        Socket, N, Key);
               ({FeedId, EncodedInt}, N) ->
                    {Rep, Rec, PeerSeq} = ebt_vc:decode_clock_int(EncodedInt),
                    FeedId =:= Self andalso own_feed:peer_note({Rep, PeerSeq}),
                    send_feed_msgs_after(FeedId, {Rep, Rec, PeerSeq}, -ReqNo,
-                                        Socket, N, Key, Deadline)
+                                        Socket, N, Key)
            end,
     run_slice(ReqNo, Deadline, fun now_ms/0, Step, Nonce).
 
@@ -452,22 +459,20 @@ slice_next(ReqNo, Rest, Done, Deadline, Now, Step, NewNonce) ->
             run_slice(ReqNo, Rest, Done + 1, Deadline, Now, Step, NewNonce)
     end.
 
-send_feed_msgs_after(_, {false, _, _}, _, _, Nonce, _, _) -> Nonce;
+send_feed_msgs_after(_, {false, _, _}, _, _, Nonce, _) -> Nonce;
 
-send_feed_msgs_after(_, {true, false, _}, _, _, Nonce, _, _) -> Nonce;
+send_feed_msgs_after(_, {true, false, _}, _, _, Nonce, _) -> Nonce;
 
 %% Iterate through a feed and send all messages with sequence > AfterSeq.
 %% Each message is re-encoded: only the "value" field is sent, not the full
 %% {key, value, timestamp} envelope stored on disk.
-send_feed_msgs_after(FeedId, {true, true, AfterSeq}, OutReqNo, Socket, Nonce, Key,
-                     Deadline) ->
+send_feed_msgs_after(FeedId, {true, true, AfterSeq}, OutReqNo, Socket, Nonce, Key) ->
     case replicate_feed(FeedId) of
         false -> Nonce;
-        true  -> send_feed_msgs_after_ok(FeedId, AfterSeq, OutReqNo, Socket, Nonce,
-                                         Key, Deadline)
+        true  -> send_feed_msgs_after_ok(FeedId, AfterSeq, OutReqNo, Socket, Nonce, Key)
     end.
 
-send_feed_msgs_after_ok(FeedId, PeerSeq, OutReqNo, Socket, Nonce, Key, Deadline) ->
+send_feed_msgs_after_ok(FeedId, PeerSeq, OutReqNo, Socket, Nonce, Key) ->
     Pid = utils:find_or_create_feed_pid(FeedId),
     AfterSeq = sent_floor(FeedId, PeerSeq, now_ms()),
     case Pid of
@@ -476,7 +481,7 @@ send_feed_msgs_after_ok(FeedId, PeerSeq, OutReqNo, Socket, Nonce, Key, Deadline)
         _ ->
             case ssb_feed:servable_from(Pid, AfterSeq) of
                 true            -> send_from(FeedId, Pid, AfterSeq, OutReqNo,
-                                             Socket, Nonce, Key, Deadline);
+                                             Socket, Nonce, Key);
                 {false, Lowest} -> refuse(FeedId, AfterSeq, Lowest, Nonce)
             end
     end.
@@ -551,13 +556,22 @@ refuse(FeedId, AfterSeq, Lowest, Nonce) ->
 %% messages for a socket that was already closed while every other user
 %% of the feed waited.
 %%
-%% Past Deadline the catch-up stops the same way, after at least one
-%% message, and answers {more, Nonce, {FeedId, {resume, LastSent}}} for
-%% run_slice/7 to come back to.  (The fold is not thrown out of: the log's
-%% file would be left open in this long-lived process.)
-send_from(FeedId, Pid, AfterSeq, OutReqNo, Socket, Nonce, Key, Deadline) ->
+%% After ?FEED_SEND_MS of sending the catch-up stops the same way, and
+%% answers {more, Nonce, {FeedId, {resume, LastSent}}} for run_slice/7 to
+%% come back to.  (The fold is not thrown out of: the log's file would be
+%% left open in this long-lived process.)
+%%
+%% A resume reads the log from the start again, decoding what the peer
+%% already has, so it must be rare next to the sending it buys.  It was
+%% not: stopped at the clock slice's 1 s deadline, which the skipped
+%% prefix of a big feed had already used up, each resume sent ONE message
+%% and re-read the feed — quadratic, and with ~50 peers catching up it
+%% pinned both of the pub's cores until no handshake finished inside its
+%% 5 s (pub, Dec 20: silkpurse and sbutt health could not connect).
+send_from(FeedId, Pid, AfterSeq, OutReqNo, Socket, Nonce, Key) ->
     Send = fun(MsgData, N) -> send_msg_data(MsgData, OutReqNo, Socket, N, Key) end,
-    Stop = fun() -> now_ms() >= Deadline end,
+    erase(ebt_sending_since),
+    Stop = fun() -> sent_for_long_enough(now_ms()) end,
     {Result, NewNonce, Last} =
         ssb_feed:fold_servable(FeedId, Pid, AfterSeq,
                                fun(MsgData, Acc) ->
@@ -581,6 +595,13 @@ send_from(FeedId, Pid, AfterSeq, OutReqNo, Socket, Nonce, Key, Deadline) ->
 %% {ok | stopped | {failed, Reason, Seq}, Nonce, LastSent}; LastSent is the
 %% sequence of the last message that went out.  `stopped` is only reached
 %% once a message has been sent, so every slice makes progress.
+%% Called after each send: the first starts this feed's ?FEED_SEND_MS.
+sent_for_long_enough(Now) ->
+    case get(ebt_sending_since) of
+        undefined -> put(ebt_sending_since, Now), false;
+        Since     -> Now - Since >= ?FEED_SEND_MS
+    end.
+
 send_step(_MsgData, _AfterSeq, _Send, _Stop, {{failed, _, _}, _, _} = Acc) ->
     Acc;
 send_step(_MsgData, _AfterSeq, _Send, _Stop, {stopped, _, _} = Acc) ->
@@ -763,6 +784,15 @@ send_step_stops_at_deadline_test() ->
     AfterThree = fun() -> N = get(sends) + 1, put(sends, N), N >= 3 end,
     ?assertEqual({stopped, 3, 5}, Run(AfterThree)),
     ?assertEqual({ok, 6, 8}, Run(fun() -> false end)).
+
+%% A feed's sending time starts at its first send, not at the start of
+%% the slice: skipping what the peer already has costs none of it.
+feed_budget_starts_at_first_send_test() ->
+    erase(ebt_sending_since),
+    ?assertNot(sent_for_long_enough(100000)),
+    ?assertNot(sent_for_long_enough(100000 + ?FEED_SEND_MS - 1)),
+    ?assert(sent_for_long_enough(100000 + ?FEED_SEND_MS)),
+    erase(ebt_sending_since).
 
 %% A step that stops part way through a feed puts the rest of that feed
 %% back at the front and comes back for it, before the feeds after it.

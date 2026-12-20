@@ -208,8 +208,12 @@ check_data(IoDev, Data, Len) ->
 %% Fold over every message frame in an offset log file (the global log.offset
 %% or any per-feed log.offset).  Fun(MsgBinary, Acc) -> NewAcc.
 %% Returns Acc unchanged if the file does not exist.
+%%
+%% Opened raw with read-ahead: the fold reads in the process that opened
+%% the file, and a frame is three small reads, which through a non-raw
+%% file's io server were three message round trips per message.
 fold_log_file(Fun, Acc, FilePath) ->
-    case file:open(FilePath, [read, binary]) of
+    case file:open(FilePath, [read, binary, raw, {read_ahead, 65536}]) of
         {ok, IoDev} ->
             fold_log_loop(Fun, Acc, IoDev);
         {error, enoent} ->
