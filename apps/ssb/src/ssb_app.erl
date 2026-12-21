@@ -68,7 +68,41 @@ start_node(_LogLevel) ->
     %% After the tree: a local client is the owner, and its first call may
     %% need any part of the node.
     ok = start_local_listener(config:local_socket()),
+    load_extra_code(os:getenv("SSB_EXTRA_PA", "")),
     {ok, Sup}.
+
+%% Extra code — the maxbutt package's ebin, with distel — is put on the
+%% path by `-pa ${SSB_EXTRA_PA}` in vm.args, but a release boots in
+%% embedded mode, where nothing on the path loads by being called.  Every
+%% maxbutt call from Emacs is then `undef', and distel's own upload of its
+%% modules races the first command (Dec 21).  So load them here, once.
+%%
+%% Only what is not loaded already: a module of the release is never
+%% replaced by a same-named one from outside it.  Nothing here may stop
+%% the node starting.
+load_extra_code(Env) ->
+    Mods = [M || M <- extra_modules(Env), code:is_loaded(M) =:= false],
+    Loaded = [M || M <- Mods,
+                   element(1, catch code:load_file(M)) =:= module],
+    case {Mods, Loaded} of
+        {[], _} -> ok;
+        _ ->
+            ?LOG(notice, "Loaded extra code from SSB_EXTRA_PA: ~p~s~n",
+                 [Loaded, case Mods -- Loaded of
+                              []     -> "";
+                              Failed -> io_lib:format(" (failed: ~p)",
+                                                      [Failed])
+                          end])
+    end.
+
+%% The modules in the beam files of the directories named in Env,
+%% space-separated as in vm.args.  Missing directories, and the "." the
+%% vm.args default puts there, add nothing.
+extra_modules(Env) ->
+    Dirs = [D || D <- string:lexemes(Env, " "), D =/= "."],
+    lists:usort([list_to_atom(filename:basename(F, ".beam"))
+                 || D <- Dirs,
+                    F <- filelib:wildcard(filename:join(D, "*.beam"))]).
 
 %% The local socket: muxrpc for the node's owner, with no handshake and no
 %% box-stream (ssb_peer, local = true).  Off unless {local_socket, Path} is
@@ -171,6 +205,22 @@ bind_path_test() ->
         ?assertEqual({ok, Long}, bind_path(filename:join(Link, Long)))
     after
         file:delete(Link)
+    end.
+
+extra_modules_test() ->
+    Dir = filename:join("/tmp", "ssb_app_extra_" ++ os:getpid()),
+    ok = filelib:ensure_dir(filename:join(Dir, "x")),
+    try
+        ok = file:write_file(filename:join(Dir, "zz_extra_a.beam"), <<>>),
+        ok = file:write_file(filename:join(Dir, "zz_extra_b.beam"), <<>>),
+        ok = file:write_file(filename:join(Dir, "notes.txt"), <<>>),
+        ?assertEqual([zz_extra_a, zz_extra_b],
+                     extra_modules(". " ++ Dir ++ " /no/such/dir")),
+        ?assertEqual([], extra_modules("")),
+        ?assertEqual([], extra_modules("."))
+    after
+        [file:delete(F) || F <- filelib:wildcard(filename:join(Dir, "*"))],
+        file:del_dir(Dir)
     end.
 
 simple_test() ->

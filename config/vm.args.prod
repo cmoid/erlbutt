@@ -16,6 +16,14 @@
 ## -name line below.
 -name ${SSB_NODE:-ssb@127.0.0.1}
 
+## Extra code paths, space-separated: the maxbutt package's ebin, for
+## maxbutt/distel from Emacs.  Its modules are loaded at boot (ssb_app),
+## since an embedded release loads nothing on first call.  Harmless when
+## unset — the "." default adds nothing.
+##
+##   SSB_EXTRA_PA=~/.emacs.d/maxbutt/ebin bin/ssb console
+-pa ${SSB_EXTRA_PA:-.}
+
 ## Bind the distribution listener to loopback only.
 -kernel inet_dist_use_interface {127,0,0,1}
 

@@ -131,11 +131,13 @@ them, and the node's functions, directly.
   applies the same permission check a muxrpc caller of the given class
   would get (see [plugins](plugins.md#calling-methods-from-inside-the-node)).
   maxbutt's admin commands go through it as `owner`.
-- **Its code has to be on the node.** The `devpkg` release takes an
-  extra code path from `SSB_EXTRA_PA`, for maxbutt's `ebin`. The release
-  boots in embedded mode, which never loads modules on demand, so after
-  each node start the maxbutt modules must be loaded by hand
-  (`code:load_file/1`).
+- **Its code has to be on the node.** The `devpkg` and `prod` releases
+  take extra code paths from `SSB_EXTRA_PA` (space-separated), for
+  maxbutt's `ebin`. The release boots in embedded mode, which never
+  loads modules on demand, so `ssb_app` loads every module in those
+  directories at boot, skipping any the release already has. Without
+  that, every maxbutt call is `undef`, and distel's own upload of its
+  modules races the first command.
 
 The same route is open to any Erlang or Elixir program. HighWire uses it
 too, through `erpc`, but only for an engine it started itself. When it
