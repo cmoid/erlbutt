@@ -9,6 +9,10 @@
 
 -behaviour(gen_server).
 
+%% Our register/2 and unregister/1 share names with the process-registry
+%% BIFs; a local call here always means ours.
+-compile({no_auto_import, [register/2, unregister/1]}).
+
 -export([start_link/0,
          register/2,
          unregister/1,

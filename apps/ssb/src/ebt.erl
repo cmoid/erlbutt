@@ -837,8 +837,8 @@ replace_repl_set_has_no_gap_test() ->
     Self = self(),
     Reader = spawn(fun() -> Self ! {misses, read_loop(Stay, 0, 0)} end),
     [replace_repl_set([Stay | [<<"@f", (integer_to_binary(I))/binary>>
-                               || I <- lists:seq(1, I rem 50)]])
-     || I <- lists:seq(1, 20000)],
+                               || I <- lists:seq(1, N rem 50)]])
+     || N <- lists:seq(1, 20000)],
     Reader ! stop,
     receive {misses, M} -> ?assertEqual(0, M) end,
     [] = replace_repl_set([]),
