@@ -479,11 +479,25 @@ send_feed_msgs_after_ok(FeedId, PeerSeq, OutReqNo, Socket, Nonce, Key) ->
         bad ->
             Nonce;
         _ ->
-            case ssb_feed:servable_from(Pid, AfterSeq) of
+            case has_more_than(Pid, AfterSeq) andalso
+                     ssb_feed:servable_from(Pid, AfterSeq) of
+                false           -> Nonce;
                 true            -> send_from(FeedId, Pid, AfterSeq, OutReqNo,
                                              Socket, Nonce, Key);
                 {false, Lowest} -> refuse(FeedId, AfterSeq, Lowest, Nonce)
             end
+    end.
+
+%% Is there anything past AfterSeq to send?  Asked of the feed's state, not
+%% its log.  Without it, a feed the peer already holds to the end was read
+%% and decoded in full only to find nothing to send — for every feed in
+%% every clock, so an up-to-date peer cost as much as a new one: ~10,000
+%% feeds per clock, a clock every 30 s per erlbutt connection (pub, Dec 21:
+%% the CPU profile was nearly all JSON decoding).
+has_more_than(Pid, AfterSeq) ->
+    case ssb_feed:current_seq(Pid) of
+        Seq when is_integer(Seq) -> Seq > AfterSeq;
+        _                        -> false
     end.
 
 %%%-------------------------------------------------------------------

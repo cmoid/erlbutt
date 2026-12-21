@@ -169,7 +169,8 @@ cancel_timer(Ref)       -> erlang:cancel_timer(Ref), ok.
 dial_candidates() ->
     Now = erlang:system_time(millisecond),
     Backoff = load_backoff(),
-    Candidates = dedup(lan_candidates() ++ order(known_candidates(), Backoff)),
+    Candidates = not_self(dedup(lan_candidates() ++ order(known_candidates(), Backoff)),
+                          own_key()),
     {Due, Held} = lists:partition(
                     fun(C) -> due(addr(C), Backoff, Now) end, Candidates),
     ?SSB_DEBUG("peer_dialer: ~p candidate(s), ~p connected~n",
@@ -275,6 +276,21 @@ decode_feed_id(<<"@", Rest/binary>>) ->
     end;
 decode_feed_id(_) ->
     error.
+
+%% Never dial our own key.  Other peers announce this node's address, so it
+%% turns up in conn.json like any pub; and a connection to ourselves is
+%% never in peer_registry (ssb_peer keeps self-connections out of it), so
+%% is_connected/1 always said no and every pass dialed again.  Each dial
+%% succeeded and none ever ended: on the pub, 49 connections to itself, each
+%% running full EBT against its own store, until no real handshake could
+%% finish (Dec 21).
+not_self(Candidates, undefined) -> Candidates;
+not_self(Candidates, Own)       -> [C || {_, _, K} = C <- Candidates, K =/= Own].
+
+own_key() ->
+    try base64:decode(keys:pub_key())
+    catch _:_ -> undefined
+    end.
 
 %% Remove duplicate candidates by raw public key, preserving first occurrence.
 dedup(Candidates) ->
@@ -542,6 +558,15 @@ unproven_order_varies_test() ->
 %% pub.cmoid.org — the live pub and a stale one for a key it no longer
 %% uses — back off independently.  Keying on the host would have suppressed
 %% the working pub along with the dead address.
+%% Our own key is never a candidate, wherever it came from; with no key
+%% loaded nothing is filtered.
+not_self_test() ->
+    Own = <<1:256>>,
+    Other = <<2:256>>,
+    Cands = [{<<"pub.example">>, 8008, Own}, {<<"peer.example">>, 8008, Other}],
+    ?assertEqual([{<<"peer.example">>, 8008, Other}], not_self(Cands, Own)),
+    ?assertEqual(Cands, not_self(Cands, undefined)).
+
 addr_test() ->
     Key1 = base64:decode(~"ASFlv8MHXcuHeRMruDnUPZwMkFTx+t1fYvoP7xWkXRo="),
     Key2 = base64:decode(~"r3Rf1DPAWGi/FBXP7GCpcDBzB1VFy7tbSANC6Hi/s0c="),
