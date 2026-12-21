@@ -6,7 +6,7 @@
 ## node's code path:
 ##
 ##   SSB_EXTRA_PA=/path/to/maxbutt/ebin bin/ssb console
--name ${SSB_NODE:-erlbutt@localhost}
+-name ${SSB_NODE:-erlbutt@127.0.0.1}
 -setcookie ${SSB_COOKIE:-erlbutt}
 
 ## Extra code paths (e.g. the maxbutt package's ebin).  Harmless when unset.

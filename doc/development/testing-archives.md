@@ -87,7 +87,7 @@ A correct copy is about 60M.
 ```shell
 SSB_HOME=/tmp/ssb-nodeb \
 SSB_PORT=8009 \
-SSB_NODE=erlbutt-b@localhost \
+SSB_NODE=erlbutt-b@127.0.0.1 \
 SSB_DIST_PORT=9200 \
 SSB_DIST_PORT_MAX=9210 \
 /tmp/ssb-nodeb/bin/ssb console

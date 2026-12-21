@@ -412,7 +412,7 @@ node — and therefore a local epmd — the moment it comes up, and `-L 4369`
 cannot bind a port something already holds. With the tunnel up, distel's
 lookup of `ssb` reaches the *remote* epmd, gets 9100, and connects back
 through the second forward. Point maxbutt's `ssb-node` at `ssb@127.0.0.1`
-(prod naming, not `erlbutt@localhost`) and give it the node's cookie:
+(prod naming, not `erlbutt@127.0.0.1`) and give it the node's cookie:
 `sudo cat /var/lib/erlbutt/.erlang.cookie`.
 
 Two gotchas. Every RPC now crosses the internet rather than a LAN, so

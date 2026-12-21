@@ -105,7 +105,7 @@ libsodium to install.
 
 ### If you have an SSH tunnel open, local release commands hit the REMOTE node
 
-`config/vm.args.src` names the node `erlbutt@localhost` and puts Erlang
+`config/vm.args.src` names the node `erlbutt@127.0.0.1` and puts Erlang
 distribution on port 9100, and the documented way to reach a remote node
 is to forward both that and epmd:
 
@@ -113,7 +113,7 @@ is to forward both that and epmd:
 ssh -L 4369:localhost:4369 -L 9100:localhost:9100 <box>
 ```
 
-While that tunnel is up, `erlbutt@localhost` **on the laptop resolves to
+While that tunnel is up, `erlbutt@127.0.0.1` **on the laptop resolves to
 the node on the box**. Every release command that works over distribution
 therefore targets the remote node:
 
@@ -129,14 +129,14 @@ commands look local, run from a local release directory, and succeed.
 
 The tunnel also makes a local node unstartable — the name is already
 taken, and the only symptom is a line in `log/erlang.log.1` saying
-`the name erlbutt@localhost seems to be in use by another Erlang node`,
+`the name erlbutt@127.0.0.1 seems to be in use by another Erlang node`,
 while `bin/ssb ping` cheerfully answers `pong` from the far end.
 
 Both are avoided by naming a local test node differently, which
 `vm.args.src` already supports:
 
 ```
-SSB_NODE=erlbutt_test@localhost SSB_DIST_PORT=9177 ./bin/ssb daemon
+SSB_NODE=erlbutt_test@127.0.0.1 SSB_DIST_PORT=9177 ./bin/ssb daemon
 ```
 
 To check which you are actually talking to before running anything

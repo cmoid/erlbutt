@@ -9,7 +9,7 @@
 ##   SSB_NODE=erlbutt@192.168.4.26 bin/ssb console
 ##
 ## The connecting node (maxbutt) must use the SAME cookie and a long node name.
--name ${SSB_NODE:-erlbutt@localhost}
+-name ${SSB_NODE:-erlbutt@127.0.0.1}
 -setcookie ${SSB_COOKIE:-erlbutt}
 -pa ${HOME}/code/erlbutt/_build/default/lib/ssb/ebin
 -pa ${HOME}/code/erlbutt/_build/test/extras/test

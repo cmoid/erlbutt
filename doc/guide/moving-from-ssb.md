@@ -139,9 +139,15 @@ ln -s /path/to/backup/flume/log.offset ~/erlbutt-ssb/log.offset
 ## 4. Convert, with the views paused
 
 ```shell
-SSB_HOME=~/erlbutt-ssb SSB_NODE=moid@localhost SSB_DIST_PORT=9300 \
+SSB_HOME=~/erlbutt-ssb SSB_NODE=moid@127.0.0.1 SSB_DIST_PORT=9300 \
   ~/erlbutt-ssb/bin/ssb console
 ```
+
+Give the node a host part with a dot, such as `127.0.0.1`. A long name like
+`moid@localhost` starts, but no other Erlang node can connect to it
+(`Hostname localhost is illegal`), so `bin/ssb remote_console` fails
+with `Could not connect`. Attach later with the same two variables:
+`SSB_NODE=moid@127.0.0.1 SSB_DIST_PORT=9300 ~/erlbutt-ssb/bin/ssb remote_console`.
 
 Then, in that shell:
 
