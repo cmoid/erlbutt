@@ -46,6 +46,10 @@ manifest() ->
 handle_rpc([~"admin", ~"status"], _Args, _Caller) ->
     {WallMs, _} = erlang:statistics(wall_clock),
     {reply, {[{~"id",              keys:pub_key_disp()},
+              %% the ssb app's vsn: `git describe` when it was built, so
+              %% "0.4.1" for a tagged release
+              {~"version",         ssb_version()},
+              {~"otp",             list_to_binary(erlang:system_info(otp_release))},
               {~"uptimeMs",        WallMs},
               {~"feeds",           feed_count()},
               {~"dialerEnabled",   dialer_enabled()},
@@ -366,6 +370,12 @@ feed_count() ->
     try length(feed_store:feed_dirs()) catch _:_ -> 0 end.
 
 %% JSON has no `undefined`; an unset config value is null.
+ssb_version() ->
+    case application:get_key(ssb, vsn) of
+        {ok, Vsn} -> list_to_binary(Vsn);
+        undefined -> null
+    end.
+
 null_for_undefined(undefined) -> null;
 null_for_undefined(V)         -> V.
 

@@ -28,9 +28,10 @@ Identity and service
 | `sbutt init --from DIR` | Adopt an existing erlbutt data directory (copied, not moved). *No node needed.* |
 | `sbutt init --check` | Exit 0 if there is a usable identity. *No node needed.* |
 | `sbutt install-service --user\|--system [...]` | Install the release as a service; the same as `bin/install-service`. `--help` lists its options. |
+| `sbutt version` (or `--version`) | Print this `sbutt`'s version and the running node's, which differ after installing a release and before restarting the node. Exits 1 if the node can't be reached. A node older than 0.4.2 reports `unknown`. |
 | `sbutt whoami` (or `id`) | Print the node's feed id. |
 | `sbutt ping` | Check the node answers. |
-| `sbutt health` | A report on the node, its views and its store: feeds, hops, dialer, invalid signatures, each view's progress, store tables, connected peers. Start here when something seems wrong. |
+| `sbutt health` | A report on the node, its views and its store: version, feeds, hops, dialer, invalid signatures, each view's progress, store tables, connected peers. Start here when something seems wrong. |
 
 Publishing
 ----------

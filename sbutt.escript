@@ -78,6 +78,8 @@ main(["gc", "list"]) ->
     run_local(fun cmd_gc_list/0);
 main(["gc", "purge", Stamp]) ->
     run_local(fun() -> cmd_gc_purge(Stamp) end);
+main(["version"])         -> cmd_version();
+main(["--version"])       -> cmd_version();
 main(["whoami"])          -> run(fun cmd_whoami/1);
 main(["id"])              -> run(fun cmd_whoami/1);
 main(["ping"])            -> run(fun cmd_ping/1);
@@ -357,6 +359,48 @@ port() ->
 
 %%% Commands ---------------------------------------------------------------
 
+%% `sbutt version`: this sbutt's version, then the running node's.
+%%
+%% They differ more often than you would think: after installing a new
+%% release and before restarting the node, or with a PATH that finds an
+%% older install's sbutt.  So both are printed, and the node's comes from
+%% the node itself (admin.status), not from the files on disk.
+%%
+%% Exits 1 when the node cannot be asked, after printing what it can.
+cmd_version() ->
+    init_paths(),
+    io:format("sbutt  ~s~n", [local_version()]),
+    setup(),
+    case connect() of
+        {ok, Peer} ->
+            Line = case admin_call(Peer, [<<"admin">>, <<"status">>]) of
+                       {Props} when is_list(Props) -> node_version_line(Props);
+                       Other -> io_lib:format("unavailable: ~p", [Other])
+                   end,
+            io:format("node   ~s~n", [Line]),
+            catch gen_server:stop(Peer),
+            ok;
+        {error, Reason} ->
+            io:format("node   not reachable: ~p~n", [Reason]),
+            erlang:halt(1)
+    end.
+
+%% The ssb app this escript loaded: the current release's (see
+%% add_release_paths), or the checkout's in a dev tree.
+local_version() ->
+    _ = application:load(ssb),
+    case application:get_key(ssb, vsn) of
+        {ok, Vsn} -> Vsn;
+        undefined -> "unknown"
+    end.
+
+%% A node older than 0.4.2 has no version in admin.status.
+node_version_line(Props) ->
+    case gv(<<"version">>, Props, null) of
+        null -> "unknown (older than 0.4.2)";
+        Vsn  -> io_lib:format("~s (OTP ~s)", [Vsn, gv(<<"otp">>, Props, <<"?">>)])
+    end.
+
 %% One-shot health report over the admin namespace.
 %%
 %% Everything here is owner-only, and this escript authenticates with the
@@ -377,6 +421,7 @@ cmd_health(Peer) ->
     case Status of
         {Props} ->
             io:format("  id              ~s~n", [gv(<<"id">>, Props, <<"?">>)]),
+            io:format("  version         ~s~n", [node_version_line(Props)]),
             io:format("  uptime          ~s~n",
                       [fmt_uptime(gv(<<"uptimeMs">>, Props, 0))]),
             io:format("  feeds on disk   ~p~n", [gv(<<"feeds">>, Props, 0)]),
@@ -1587,6 +1632,7 @@ usage() ->
     io:format("  install-service --user|--system [...]~n"),
     io:format("                                Run this release as a service~n"),
     io:format("                                (bin/install-service --help)~n"),
+    io:format("  version                       Show sbutt's and the node's version~n"),
     io:format("  whoami                        Show local SSB identity~n"),
     io:format("  id                            Alias for whoami~n"),
     io:format("  ping                          Ping local erlbutt node~n"),
