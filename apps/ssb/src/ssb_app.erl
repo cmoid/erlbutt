@@ -1,6 +1,7 @@
 %% SPDX-License-Identifier: GPL-2.0-only
 %%
 %% Copyright (C) 2023 Charles Moid
+%%
 -module(ssb_app).
 
 -include_lib("kernel/include/file.hrl").
@@ -25,10 +26,9 @@ start(_StartType, _StartArgs) ->
 
     %% Before anything opens a socket or touches the store: refuse to run
     %% against data written by a newer build.  Not binding the port is part
-    %% of not running — a half-started node that answers peers while
-    %% declining to read its own floors is worse than one that stopped.
+    %% of not running.
     %%
-    %% And before even that: one node per data directory (store_lock).
+    %% One node per data directory (store_lock).
     Dir = ssb_paths:repo_dir(),
     case store_lock:acquire(Dir) of
         ok ->
@@ -73,13 +73,10 @@ start_node(_LogLevel) ->
 
 %% Extra code — the maxbutt package's ebin, with distel — is put on the
 %% path by `-pa ${SSB_EXTRA_PA}` in vm.args, but a release boots in
-%% embedded mode, where nothing on the path loads by being called.  Every
-%% maxbutt call from Emacs is then `undef', and distel's own upload of its
-%% modules races the first command (Dec 21).  So load them here, once.
+%% embedded mode, where nothing on the path loads by being called.
 %%
 %% Only what is not loaded already: a module of the release is never
-%% replaced by a same-named one from outside it.  Nothing here may stop
-%% the node starting.
+%% replaced by a same-named one from outside it.
 load_extra_code(Env) ->
     Mods = [M || M <- extra_modules(Env), code:is_loaded(M) =:= false],
     Loaded = [M || M <- Mods,
