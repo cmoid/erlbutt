@@ -719,6 +719,12 @@ store_message(Body) ->
                         case ssb_feed:store_msg_checked(Pid, Msg) of
                             stored ->
                                 {ok, Msg#message.author, Msg#message.sequence};
+                            skipped when Msg#message.validated =:= false ->
+                                %% Failed its signature check: keep what the
+                                %% peer sent, the only evidence of whether
+                                %% it was forged or we re-encoded it wrong.
+                                _ = rejected_msgs:keep(Msg, Body),
+                                skipped;
                             _ ->
                                 %% Duplicate, or a chain-broken message we
                                 %% reject: don't ack, so we don't re-invite the
