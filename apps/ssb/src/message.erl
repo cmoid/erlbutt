@@ -389,6 +389,62 @@ utf16_low_bytes(CP) ->
 current_time() ->
     erlang:system_time(millisecond).
 
+%% A float as JavaScript's Number::toString writes it (ECMA-262 6.1.6.1.20),
+%% which is what JSON.stringify uses.  Both pick the shortest digits that
+%% round-trip, so only the layout differs.  With the digits D (K of them,
+%% no leading or trailing zeros) and the value 0.D x 10^N:
+%%
+%%   K =< N =< 21   D then N-K zeros            1e20   -> 100000000000000000000
+%%   0 <  N =< 21   D with a point after N      123.45
+%%  -6 <  N =< 0    0. then -N zeros then D     1e-6   -> 0.000001
+%%   otherwise      d[.ddd]e+X / e-X, X = N-1   1e21   -> 1e+21
+%%
+%% -0 is written 0.  NaN and infinities have no JSON form and never come
+%% out of a decoder.
+js_float(F) when F == 0 ->
+    ~"0";
+js_float(F) when F < 0 ->
+    [$- | js_float(-F)];
+js_float(F) ->
+    {Digits, N} = js_digits(float_to_list(F, [short])),
+    K = length(Digits),
+    if
+        K =< N, N =< 21 ->
+            Digits ++ lists:duplicate(N - K, $0);
+        0 < N, N =< 21 ->
+            {I, Fr} = lists:split(N, Digits),
+            I ++ [$. | Fr];
+        -6 < N, N =< 0 ->
+            "0." ++ lists:duplicate(-N, $0) ++ Digits;
+        true ->
+            Sign = if N - 1 >= 0 -> $+; true -> $- end,
+            Mant = case Digits of
+                       [D]       -> [D];
+                       [D | Ds]  -> [D, $. | Ds]
+                   end,
+            Mant ++ [$e, Sign | integer_to_list(abs(N - 1))]
+    end.
+
+%% Shortest digits and decimal-point position from float_to_list/2's
+%% [short] output, which is "I.F" or "I.FeX".
+js_digits(S) ->
+    {Mant, Exp} = case string:split(S, "e") of
+                      [M, E] -> {M, list_to_integer(E)};
+                      [M]    -> {M, 0}
+                  end,
+    {Int, Frac} = case string:split(Mant, ".") of
+                      [I, Fr] -> {I, Fr};
+                      [I]     -> {I, ""}
+                  end,
+    strip_zeros(Int ++ Frac, length(Int) + Exp).
+
+strip_zeros([$0 | Ds], N) when Ds =/= [] -> strip_zeros(Ds, N - 1);
+strip_zeros(Ds, N) ->
+    {lists:reverse(drop_zeros(lists:reverse(Ds))), N}.
+
+drop_zeros([$0 | Ds]) when Ds =/= [] -> drop_zeros(Ds);
+drop_zeros(Ds) -> Ds.
+
 ssb_encoder(Val, Encoder, Options) ->
     ssb_encoder1(Val, Encoder, Options, 0).
 
@@ -458,6 +514,14 @@ ssb_encoder1({Key, Val}, Encoder, Options, Ind) ->
 ssb_encoder1(Bin, Encoder, _Options, _Ind) when is_binary(Bin) ->
     encode_string(Bin, Encoder);
 
+%% Floats likewise: OTP's json writes Erlang's shortest form
+%% (9.691449834862513e76, 1.0e21, 1.0e-6) where JSON.stringify writes
+%% 9.691449834862513e+76, 1e+21, 0.000001.  A genuine 2017 post carrying
+%% two such numbers failed its signature check on the pub for exactly
+%% this reason, and stalled its feed.
+ssb_encoder1(F, _Encoder, _Options, _Ind) when is_float(F) ->
+    js_float(F);
+
 ssb_encoder1(Other, Encoder, Options, _Ind) ->
     GoodAtom = is_atom(Other) andalso ((Other == null)
                                        orelse
@@ -507,6 +571,39 @@ hex(N)             -> $a + N - 10.
 
 
 -ifdef(TEST).
+
+%% Expected strings are JSON.stringify's (checked against node over 200k
+%% random doubles when this was written).
+js_float_test_() ->
+    Enc = fun(F) -> iolist_to_binary(ssb_encoder(F, fun ssb_encoder/3, [])) end,
+    [?_assertEqual(Js, Enc(F)) || {F, Js} <-
+        [{9.691449834862513e76,    ~"9.691449834862513e+76"},
+         {1.0e21,                  ~"1e+21"},
+         {1.0e20,                  ~"100000000000000000000"},
+         {1.2345678901234568e20,   ~"123456789012345680000"},
+         {123.45,                  ~"123.45"},
+         {1.5,                     ~"1.5"},
+         {0.1,                     ~"0.1"},
+         {1.0e-6,                  ~"0.000001"},
+         {1.0e-7,                  ~"1e-7"},
+         {-3.25e-9,                ~"-3.25e-9"},
+         {5.0e-324,                ~"5e-324"},
+         {1.7976931348623157e308,  ~"1.7976931348623157e+308"},
+         {-0.0,                    ~"0"},
+         {1525368113120.001,       ~"1525368113120.001"}]].
+
+%% A genuine post (seq 1557 of @TXKFQehl…, May 2017) that the pub
+%% rejected because its content holds two floats with exponents.
+float_exponent_signature_test() ->
+    Value = <<"{\"previous\":\"%gbem82xZNVHbOM2pyOlxymsAfstdMFfGSoawWQtObX8=.sha256\","
+              "\"author\":\"@TXKFQehlyoSn8UJAIVP/k2BjFINC591MlBC2e2d24mA=.ed25519\","
+              "\"sequence\":1557,\"timestamp\":1495245157893,\"hash\":\"sha256\","
+              "\"content\":{\"type\":\"post\",\"transactionHash\":9.691449834862513e+76,"
+              "\"address\":7.073631810716965e+46,\"event\":\"ActionAdded\","
+              "\"text\":\"{\\\"actionID\\\":\\\"1\\\",\\\"amount\\\":\\\"0\\\","
+              "\\\"description\\\":\\\"Bind Ethereum events to Secure Scuttlebutt posts\\\"}}\"},"
+              "\"signature\":\"/Qvm9ozEfl0Thyvs+mnwhLDReZ8xeKXA3hSXOxm53SFkLEnnJ+IF0l7LSqc56Y3vl8FwarJ6k0PGmcU3U8FMAw==.sig.ed25519\"}">>,
+    ?assertEqual(true, (decode_value(Value, true))#message.validated).
 
 is_swapped_test() ->
     ?assert(is_swapped([{~"previous", null}, {~"sequence", 1}])),
