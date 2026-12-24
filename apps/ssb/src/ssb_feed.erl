@@ -31,6 +31,7 @@
          archive_boundary/1,
          seed_floor/2,
          current_seq/1,
+         current_seq/2,
          lowest_seq/1,
          servable_from/2,
          fold_servable/5,
@@ -227,6 +228,12 @@ seed_floor(FeedPid, #message{} = Genesis) ->
 %% This feed's current sequence, from state rather than from disk.
 current_seq(FeedPid) ->
     gen_server:call(FeedPid, current_seq, infinity).
+
+%% The same with a timeout, for callers that would rather do without the
+%% answer than wait on a feed busy storing or archiving (clock building).
+%% Exits {timeout, _} like any gen_server:call.
+current_seq(FeedPid, Timeout) ->
+    gen_server:call(FeedPid, current_seq, Timeout).
 
 
 %%%===================================================================

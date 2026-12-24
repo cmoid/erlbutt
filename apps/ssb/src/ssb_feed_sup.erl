@@ -25,7 +25,8 @@
 -export([start_link/0,
          invalid_signature_count/0,
          invalid_format_count/0,
-         find_or_start/1]).
+         find_or_start/1,
+         lookup/1]).
 
 -export([init/1]).
 
@@ -83,6 +84,21 @@ ensure_registry() ->
 
 %% Return the pid of the feed gen_server for FeedId, starting one if
 %% necessary.  Returns 'bad' when FeedId fails the id check.
+%% The live feed process registered under FeedId, or `undefined`.  Starts
+%% nothing.
+lookup(FeedId) ->
+    try ets:lookup(ssb_feed_registry, FeedId) of
+        [{FeedId, Pid}] when is_pid(Pid) ->
+            case is_process_alive(Pid) of
+                true  -> Pid;
+                false -> undefined
+            end;
+        _ ->
+            undefined
+    catch error:badarg ->
+        undefined
+    end.
+
 find_or_start(FeedId) ->
     case ets:lookup(ssb_feed_registry, FeedId) of
         [{FeedId, Pid}] ->
@@ -123,3 +139,28 @@ do_start(FeedId) ->
                                    [FeedId, Reason]),
             error(Reason)
     end.
+
+-ifdef(TEST).
+-include_lib("eunit/include/eunit.hrl").
+
+lookup_test() ->
+    Fresh = ets:info(ssb_feed_registry) =:= undefined,
+    Fresh andalso ets:new(ssb_feed_registry, [set, public, named_table]),
+    Live = spawn(fun() -> receive stop -> ok end end),
+    Dead = spawn(fun() -> ok end),
+    Ref = monitor(process, Dead),
+    receive {'DOWN', Ref, _, _, _} -> ok end,
+    ets:insert(ssb_feed_registry, [{<<"live">>, Live}, {<<"dead">>, Dead},
+                                   {'$lookup_test_count', 3}]),
+    ?assertEqual(Live, lookup(<<"live">>)),
+    ?assertEqual(undefined, lookup(<<"dead">>)),
+    ?assertEqual(undefined, lookup(<<"absent">>)),
+    ?assertEqual(undefined, lookup('$lookup_test_count')),
+    ets:delete(ssb_feed_registry, <<"live">>),
+    ets:delete(ssb_feed_registry, <<"dead">>),
+    ets:delete(ssb_feed_registry, '$lookup_test_count'),
+    Live ! stop,
+    Fresh andalso ets:delete(ssb_feed_registry),
+    ok.
+
+-endif.

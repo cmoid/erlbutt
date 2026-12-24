@@ -241,10 +241,20 @@ feed_dir(FeedId) ->
     <<Dir:2/binary, RestAuth/binary>> = DecodeId,
     <<Location/binary, Dir/binary, "/", RestAuth/binary>>.
 
+%% A feed that already has a process was checked when it started, so the
+%% registry is asked first and check_id/1 runs only on a miss.  It is called
+%% for every feed in every clock, and the base64 round trip in check_id/1
+%% was a quarter of a clock build on the pub (Dec 24: ~6 ms of ~20 ms for
+%% 1046 feeds).
 find_or_create_feed_pid(Id) ->
-    case check_id(Id) of
-        bad -> bad;
-        ok  -> ssb_feed_sup:find_or_start(Id)
+    case ssb_feed_sup:lookup(Id) of
+        undefined ->
+            case check_id(Id) of
+                bad -> bad;
+                ok  -> ssb_feed_sup:find_or_start(Id)
+            end;
+        Pid ->
+            Pid
     end.
 
 encode_rec(Record) ->

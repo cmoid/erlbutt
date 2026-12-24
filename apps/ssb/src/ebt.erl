@@ -46,6 +46,12 @@
 %% How long one slice of a peer's clock may run before handing the rest
 %% back to the connection (see handle_clock/5).
 -define(CLOCK_SLICE_MS, 1000).
+
+%% How long a clock waits for one feed's sequence.  An idle feed answers in
+%% microseconds (pub, Dec 24: p99 47 us, max 125 us); one busy storing or
+%% archiving is left out of this clock and goes in the next one, instead
+%% of holding up every connection whose clock reaches it.
+-define(FEED_SEQ_TIMEOUT_MS, 100).
 %% How long one feed's catch-up may go on sending before it stops and
 %% comes back (see send_from/7).  Counted from its first send, not from the
 %% start of the clock slice: reaching the first unsent message means
@@ -494,10 +500,15 @@ send_feed_msgs_after_ok(FeedId, PeerSeq, OutReqNo, Socket, Nonce, Key) ->
 %% every clock, so an up-to-date peer cost as much as a new one: ~10,000
 %% feeds per clock, a clock every 30 s per erlbutt connection (pub, Dec 21:
 %% the CPU profile was nearly all JSON decoding).
+%%
+%% A feed too busy to answer within ?FEED_SEQ_TIMEOUT_MS counts as nothing
+%% to send: the peer's next clock asks again.
 has_more_than(Pid, AfterSeq) ->
-    case ssb_feed:current_seq(Pid) of
+    try ssb_feed:current_seq(Pid, ?FEED_SEQ_TIMEOUT_MS) of
         Seq when is_integer(Seq) -> Seq > AfterSeq;
         _                        -> false
+    catch
+        exit:_ -> false
     end.
 
 %%%-------------------------------------------------------------------
@@ -673,8 +684,11 @@ send_clock_note(Seqs, OutReqNo, Socket, Nonce, Key) ->
 %% validation floor has a sequence but no stored messages yet.  Asking the
 %% log would report 0 for such a feed and ask the peer to send the entire
 %% history we deliberately declined to fetch.
+%%
+%% The skip depends on the timeout: with the old `infinity` it never
+%% happened, and a busy feed held up the clock.
 clock_entry_for(FeedId, Pid) ->
-    try ssb_feed:current_seq(Pid) of
+    try ssb_feed:current_seq(Pid, ?FEED_SEQ_TIMEOUT_MS) of
         S when is_integer(S) -> {FeedId, ebt_vc:encode_clock_int(true, true, S)};
         _                    -> {FeedId, ebt_vc:encode_clock_int(true, true, 0)}
     catch
@@ -858,6 +872,18 @@ read_loop(F, N, Misses) ->
 
 %% A note below what was sent recently is in flight; an old one, or one at
 %% or above what was sent, is believed.
+%% A feed process that takes the call and never answers, like one stuck in
+%% a long store: the clock leaves it out instead of waiting.
+busy_feed_is_skipped_test() ->
+    Busy = spawn(fun() -> receive _ -> timer:sleep(infinity) end end),
+    F = <<"@busy.ed25519">>,
+    T0 = erlang:monotonic_time(millisecond),
+    ?assertEqual(skip, clock_entry_for(F, Busy)),
+    Busy2 = spawn(fun() -> receive _ -> timer:sleep(infinity) end end),
+    ?assertEqual(false, has_more_than(Busy2, 0)),
+    ?assert(erlang:monotonic_time(millisecond) - T0 < 5 * ?FEED_SEQ_TIMEOUT_MS),
+    exit(Busy, kill), exit(Busy2, kill).
+
 sent_floor_test() ->
     F = <<"@f.ed25519">>,
     erase({ebt_sent, F}),
