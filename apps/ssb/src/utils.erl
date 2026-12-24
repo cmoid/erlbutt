@@ -250,23 +250,15 @@ find_or_create_feed_pid(Id) ->
 encode_rec(Record) ->
     iolist_to_binary(message:ssb_encoder(Record, fun message:ssb_encoder/3, [])).
 
-check_id(<<"@",Id/binary>>) ->
-        try
-            case binary:matches(Id,[~".ed25519"]) of
-                [] ->
-                    ?LOG_DEBUG("Bad author ~p ~n", [Id]),
-                    bad;
-                _Else ->
-                    RawId = strip_suffix(Id, ~".ed25519"),
-                    _DecodedId = integer_to_binary(binary:decode_unsigned(base64:decode(RawId)),16),
-                    ok
-            end
-        catch
-            error:_Reason ->
-                bad
-        end;
-check_id(_Else) ->
-    bad.
+%% A feed id must be `@`, the canonical base64 of a 32-byte key, then
+%% `.ed25519`, and nothing else: a looser check would let a peer start
+%% feed processes (and directories) for ids that are not real feeds, or
+%% for a second spelling of a real one.
+check_id(Id) ->
+    case msg_format:decode_sigil(Id, ~"@", ~".ed25519", 32) of
+        {ok, _} -> ok;
+        error   -> ?LOG_DEBUG("Bad author ~p ~n", [Id]), bad
+    end.
 
 ping_req(ReqNo) ->
     Flags = rpc_processor:create_flags(1,0,2),
@@ -419,5 +411,19 @@ incr_arbitrary_width_test() ->
     ?assertEqual(<<1>>, utils:incr(<<0>>)),
     ?assertEqual(<<0>>, utils:incr(<<255>>)),
     ?assertEqual(<<1, 0>>, utils:incr(<<0, 255>>)).
+
+check_id_test_() ->
+    Key  = crypto:strong_rand_bytes(32),
+    Good = iolist_to_binary(["@", base64:encode(Key), ".ed25519"]),
+    Short = iolist_to_binary(["@", base64:encode(binary:part(Key, 0, 31)),
+                              ".ed25519"]),
+    [?_assertEqual(ok,  check_id(Good)),
+     ?_assertEqual(bad, check_id(<<Good/binary, "junk">>)),
+     ?_assertEqual(bad, check_id(Short)),
+     ?_assertEqual(bad, check_id(binary:replace(Good, ~"=", ~""))),
+     ?_assertEqual(bad, check_id(binary:replace(Good, ~".ed25519", ~".sha256"))),
+     ?_assertEqual(bad, check_id(<<"%", (binary:part(Good, 1, byte_size(Good) - 1))/binary>>)),
+     ?_assertEqual(bad, check_id(~"@.ed25519")),
+     ?_assertEqual(bad, check_id(null))].
 
 -endif.
