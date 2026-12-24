@@ -22,18 +22,25 @@
 
 -define(MAX_FILES, 100).
 
+%% A string, not a binary: config's repo_loc is a binary, and
+%% filelib:wildcard/1 has no clause for one.
 dir() ->
-    filename:join(config:ssb_repo_loc(), "rejected").
+    filename:join(unicode:characters_to_list(config:ssb_repo_loc()),
+                  "rejected").
 
 %% Never raises: this runs on the ingest path, for a message we have
 %% already decided to drop, and a failure here must not change that.
 keep(Msg, Body) ->
     try keep(dir(), Msg, Body)
-    catch _:_ -> skipped
+    catch Class:Reason ->
+        ?LOG_WARNING("could not keep a rejected message: ~p:~p~n",
+                     [Class, Reason]),
+        skipped
     end.
 
-keep(Dir, #message{author = Author, sequence = Seq}, Body)
+keep(Dir0, #message{author = Author, sequence = Seq}, Body)
   when is_binary(Author), is_integer(Seq) ->
+    Dir = unicode:characters_to_list(Dir0),
     File = filename:join(Dir, file_name(Author, Seq)),
     case filelib:is_regular(File) of
         true ->
@@ -79,6 +86,13 @@ keeps_exact_bytes_once_test() ->
     %% a resend keeps the first copy
     ?assertEqual(exists, keep(D, msg(7), ~"other")),
     ?assertEqual({ok, Body}, file:read_file(F)).
+
+%% The data dir comes from config as a binary; the first version of this
+%% passed its string-only tests and failed on every real rejection.
+binary_dir_test() ->
+    D = list_to_binary(scratch()),
+    ?assertMatch({kept, _}, keep(D, msg(1), ~"{}")),
+    ?assertEqual(exists, keep(D, msg(1), ~"{}")).
 
 capped_test() ->
     D = scratch(),
