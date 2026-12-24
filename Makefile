@@ -1,4 +1,4 @@
-.PHONY: compile rel test ct clean distclean prod devpkg prodpkg packages release release-sync
+.PHONY: compile rel test ct bench clean distclean prod devpkg prodpkg packages release release-sync
 REBAR=./rebar3
 
 VSN  := $(shell git describe --always --tags)
@@ -50,6 +50,13 @@ test: compile
 
 ct:  compile
 	$(REBAR) ct --sname erlbutt_ct
+
+## Ingest benchmark (bench/erlbutt_bench_SUITE.erl): stage-by-stage cost of
+## storing a received message.  Not part of `ct`.  BENCH_FEEDS=<feeds dir>
+## runs it on real messages read from a store (read only); see the suite
+## for the other knobs.
+bench: compile
+	$(REBAR) ct --dir bench --sname erlbutt_bench
 
 rel: compile
 	$(REBAR) release
