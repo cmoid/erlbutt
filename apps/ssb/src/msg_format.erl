@@ -87,6 +87,7 @@ content(_) ->
 
 content_type(Type) when is_binary(Type) ->
     case utf16_length(Type) of
+        error                    -> {error, ~"content type is not valid UTF-8"};
         L when L < ?MIN_TYPE_LEN -> {error, ~"content type is too short"};
         L when L > ?MAX_TYPE_LEN -> {error, ~"content type is too long"};
         _                        -> ok
@@ -168,15 +169,15 @@ canonical_base64(Body) ->
 all_digits(Bin) ->
     lists:all(fun(C) -> C >= $0 andalso C =< $9 end, binary_to_list(Bin)).
 
+%% `error` when Bin is not valid UTF-8: such a type has no length in
+%% UTF-16 units, and the message could not be re-encoded as JSON anyway.
 utf16_length(Bin) ->
-    try unicode:characters_to_list(Bin, utf8) of
+    case unicode:characters_to_list(Bin, utf8) of
         CPs when is_list(CPs) ->
             lists:sum([case CP > 16#FFFF of true -> 2; false -> 1 end
                        || CP <- CPs]);
         _ ->
-            byte_size(Bin)
-    catch _:_ ->
-        byte_size(Bin)
+            error
     end.
 
 -ifdef(TEST).
@@ -272,6 +273,15 @@ malformed_test_() ->
      %% over the 8192-byte limit, measured as message:value_length/1 does
      ?_assertEqual(error, E([{~"content", {[{~"type", ~"post"},
                                             {~"text", binary:copy(~"x", 8200)}]}}]))].
+
+%% Tested on content_type/1 directly: a message with such a type could not
+%% be signed here, because encoding it fails (which is the point).
+invalid_utf8_type_test_() ->
+    [?_assertEqual({error, ~"content type is not valid UTF-8"},
+                   content_type(<<"po", 16#FF, "st">>)),
+     ?_assertEqual({error, ~"content type is not valid UTF-8"},
+                   content_type(<<"post", 16#C3>>)),
+     ?_assertEqual(ok, content_type(~"caf\x{E9}"))].
 
 decode_sigil_test_() ->
     Bytes = crypto:strong_rand_bytes(32),
