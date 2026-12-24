@@ -70,7 +70,9 @@ walk(<<>>, _FeedId, {FromSeq, ToSeq, LastId}, _Prev) ->
     {ok, FromSeq, ToSeq, LastId};
 walk(<<Len:32, Bin:Len/binary, Len:32, _Next:32, Rest/binary>>,
      FeedId, Acc, PrevId) ->
-    case message:decode(Bin, true) of
+    case decode_checked(Bin) of
+        {wrong_key, Seq} ->
+            {error, {wrong_key, Seq}};
         #message{validated = true, author = FeedId, id = Id,
                  sequence = Seq, previous = Prev} ->
             case chains(Seq, Prev, Acc, PrevId) of
@@ -90,6 +92,22 @@ walk(<<Len:32, Bin:Len/binary, Len:32, _Next:32, Rest/binary>>,
     end;
 walk(_, _, _, _) ->
     {error, malformed_segment}.
+
+%% A record as the peer framed it: {"key", "value", "timestamp"}.  Only
+%% the value is signed, so the key is a claim.  message:decode/2 takes it
+%% as the id, which is right for records we wrote ourselves and wrong
+%% here: the chain check compares each `previous` with the id before it,
+%% and those ids go into the hint index.  So the id is derived from the
+%% value (from_value/2, which also checks the signature), and a record
+%% whose key says otherwise is refused.
+decode_checked(Bin) ->
+    {Props} = utils:nat_decode(Bin),
+    {_, {ValueProps}} = lists:keyfind(~"value", 1, Props),
+    #message{id = Id, sequence = Seq} = Msg = message:from_value(ValueProps, true),
+    case lists:keyfind(~"key", 1, Props) of
+        {_, Id} -> Msg;
+        _       -> {wrong_key, Seq}
+    end.
 
 %% The first message may sit at any sequence — an archive of an archive
 %% starts partway down — but every one after it must follow its
@@ -161,6 +179,7 @@ verify_test_() ->
       fun rejects_a_seam_mismatch/1,
       fun rejects_a_broken_chain/1,
       fun rejects_a_foreign_author/1,
+      fun rejects_a_lying_key/1,
       fun install_is_idempotent/1]}.
 
 setup() ->
@@ -252,6 +271,24 @@ rejects_a_foreign_author({Pid, _FeedId, _}) ->
         Other = ~"@somebodyelse.ed25519",
         ?assertMatch({error, {wrong_author, _}},
                      check(Raw, Other, PrevId, FloorSeq))
+    end.
+
+%% A record's `key` is not signed, so it must match the id derived from
+%% the value.  Same length as a real id, so the frame stays well formed
+%% and only the key is wrong.
+rejects_a_lying_key({Pid, FeedId, _}) ->
+    fun() ->
+        {_Gz, Raw, PrevId, FloorSeq} = archived(Pid),
+        [<<Len:32, R1:Len/binary, Trailer/binary>>, R2] = frames(Raw),
+        {Props} = utils:nat_decode(R1),
+        {_, RealKey} = lists:keyfind(~"key", 1, Props),
+        Fake = <<"%", (binary:copy(~"A", byte_size(RealKey) - 9))/binary,
+                 "=.sha256">>,
+        Lying = binary:replace(R1, RealKey, Fake),
+        ?assertEqual(byte_size(R1), byte_size(Lying)),
+        ?assertEqual({error, {wrong_key, 1}},
+                     check(<<Len:32, Lying/binary, Trailer/binary, R2/binary>>,
+                           FeedId, PrevId, FloorSeq))
     end.
 
 %% Importing twice must not error or duplicate the segment — a client that

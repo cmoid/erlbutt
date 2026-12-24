@@ -15,7 +15,17 @@
 -include_lib("ssb/include/ssb.hrl").
 
 %% API
--export([parse/1]).
+-export([parse/1, max_body/0]).
+
+%% The largest RPC body we will buffer.  The size in a frame's header is
+%% the peer's claim, up to 4 GB, and a partial frame is kept until that
+%% many bytes arrive; without a limit one connection can hold any amount
+%% of memory.  Real frames are far smaller: a message is at most 8192
+%% bytes, blobs travel in 64 KB chunks, and JS peers stream them the
+%% same way.  8 MB leaves room for a whole 5 MB blob in one frame, the
+%% most an implementation that sends blobs unchunked could need, and for
+%% large one-shot JSON replies.
+-define(MAX_RPC_BODY, 8 * 1024 * 1024).
 
 %%%===================================================================
 %%% API
@@ -36,9 +46,16 @@ parse(Msg) ->
 
 %% private funs
 
+max_body() -> ?MAX_RPC_BODY.
+
+%% Checked as soon as the header is here, before waiting for any body.
 parseRest(Header, Rest, OrigData) ->
-    BodySize = body_size(Header),
-    extract_body(BodySize, Header, Rest, OrigData).
+    case body_size(Header) of
+        BodySize when BodySize > ?MAX_RPC_BODY ->
+            {error, {frame_too_large, BodySize}};
+        BodySize ->
+            extract_body(BodySize, Header, Rest, OrigData)
+    end.
 
 extract_body(BodySize, Header, Rest, _OrigData) when BodySize =< byte_size(Rest) ->
     <<Body:BodySize/binary,
@@ -83,6 +100,18 @@ not_enough_test() ->
     Header = create_header(Flags, 12, 1),
     ?assert(parse(utils:combine(Header, ~"trueorfalse")) ==
                 {partial,nil,utils:combine(Header, ~"trueorfalse")}).
+
+%% An announced body over the limit is refused from the header alone,
+%% without waiting for (or buffering) any of it.
+frame_too_large_test() ->
+    Flags = create_flags(1,0,2),
+    Max = max_body(),
+    ?assertMatch({partial, nil, _},
+                 parse(create_header(Flags, Max, 1))),
+    ?assertEqual({error, {frame_too_large, Max + 1}},
+                 parse(create_header(Flags, Max + 1, 1))),
+    ?assertEqual({error, {frame_too_large, 16#FFFFFFFF}},
+                 parse(create_header(Flags, 16#FFFFFFFF, 1))).
 
 over_test() ->
     Flags = create_flags(1,0,2),

@@ -121,7 +121,9 @@ recv_unbox(Socket, Key, Nonce, Buf) ->
         {partial, _, _, _} ->
             recv_unbox(Socket, Key, Nonce, NewBuf);
         {complete, Body, NewNonce, _Rem} ->
-            {Body, NewNonce}
+            {Body, NewNonce};
+        {error, Why, _, _} ->
+            error({box_stream, Why})
     end.
 
 connect(Host, Port) ->

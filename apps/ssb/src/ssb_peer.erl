@@ -948,6 +948,12 @@ unbox_and_parse(BoxData, #sbox_state{dec_sbox_key = DecBoxKey,
     case Status of
         partial ->
             {partial, NewState};
+        error ->
+            %% Failed authentication: tampered with in transit, or not
+            %% from the peer.  Nothing after it can be trusted or even
+            %% framed, so the connection ends here.
+            ?SSB_ERROR("Closing connection: box-stream ~p~n", [Msg]),
+            exit({shutdown, {box_stream, Msg}});
         complete ->
             Done = Msg == ?BOX_END,
             case Done of
@@ -957,7 +963,9 @@ unbox_and_parse(BoxData, #sbox_state{dec_sbox_key = DecBoxKey,
                 false ->
                     %% now parse rpc
                     NewState2 = rpc_parse(combine(RpcLeftOver, Msg), NewState),
-                    case size(NewBoxLeftOver) > 34 of
+                    %% 34 bytes is a whole box when it is the goodbye
+                    %% (or an empty body), so >=, not >.
+                    case size(NewBoxLeftOver) >= 34 of
                         true ->
                             unbox_and_parse(NewBoxLeftOver, NewState2);
                         false ->
@@ -979,6 +987,14 @@ rpc_parse(Data, #sbox_state{enc_nonce = EncNonce,
         case Parsed of
             {partial, nil, Rest} ->
                 {partial, Rest, EncNonce, none};
+            {error, {frame_too_large, Size}} ->
+                %% See rpc_parse:parse/1.  Closing is the only safe
+                %% answer: the claimed body cannot be skipped without
+                %% reading it, and reading it is the problem.
+                ?SSB_ERROR("Closing connection: RPC frame of ~p bytes "
+                           "announced (limit ~p)~n",
+                           [Size, rpc_parse:max_body()]),
+                exit({shutdown, {frame_too_large, Size}});
             {complete, ?RPC_END, <<>>} ->
                 ?SSB_DEBUG("The rpc call has ended ~n",[]),
                 {complete, <<>>, EncNonce, none};

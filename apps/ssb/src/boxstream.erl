@@ -55,8 +55,15 @@ box(Data, Nonce, SecretBoxKey) ->
     {combine(EncHeader, Body),
      incr(incr(Nonce))}.
 
-%% return complete or partial, no need for returning done. Complete
-%% with ?BOX_END indicates done
+%% return complete, partial or error; no need for returning done.
+%% Complete with ?BOX_END indicates done.
+%%
+%% {error, Why, Nonce, DataProc} means the stream cannot go on: a header
+%% or body that fails authentication (tampered with, or not from the
+%% peer), or a header that is not one.  The caller must close the
+%% connection.  A failed body used to come back as the plaintext
+%% <<"bad">> (shs:open_box/3's failure value), which went on into the
+%% RPC parser as if the peer had sent it.
 unbox(_SecretBoxKey, Nonce, DataProc) when byte_size(DataProc) < 34 ->
     {partial, <<>>, Nonce, DataProc};
 
@@ -64,39 +71,31 @@ unbox(SecretBoxKey, Nonce, DataProc) ->
 
     <<Header:34/binary,RestData/binary>> = DataProc,
 
-    Msg = shs:open_box(Header,
-                       Nonce,
-                       SecretBoxKey),
-
-    EndBox = Msg == ?BOX_END,
-
-    case EndBox of
-        true ->
+    case ssb_crypto:secretbox_open(Header, Nonce, SecretBoxKey) of
+        {ok, ?BOX_END} ->
             {complete, ?BOX_END, Nonce, <<>>};
-        _Else ->
-            <<Len:2/binary,Rest:16/binary>> = Msg,
-
-            LenInt = binary:decode_unsigned(Len),
-
-            AlreadyHaveBytes = LenInt > 0 andalso
-                LenInt =< size(RestData),
-
-            if AlreadyHaveBytes ->
-
-                    <<_DontCare:LenInt/binary,RemBytes/binary>> = RestData,
-                    FullPacket = <<Rest:16/binary, RestData:LenInt/binary>>,
-                    {complete,
-                     shs:open_box(FullPacket,
-                                  incr(Nonce),
-                                  SecretBoxKey),
-                     incr(incr(Nonce)),
-                     RemBytes};
-               true ->
-                    {partial,
-                     <<>>,
-                     Nonce,
-                     DataProc}
-            end
+        {ok, <<LenInt:16/big-unsigned-integer, Rest:16/binary>>} ->
+            %% A length of 0 is an empty body, and complete: it used to
+            %% count as "not enough bytes yet", for ever, so the
+            %% connection stopped reading while its buffer grew.
+            case LenInt =< size(RestData) of
+                true ->
+                    <<Body:LenInt/binary, RemBytes/binary>> = RestData,
+                    case ssb_crypto:secretbox_open(<<Rest:16/binary, Body/binary>>,
+                                                   incr(Nonce),
+                                                   SecretBoxKey) of
+                        {ok, Msg} ->
+                            {complete, Msg, incr(incr(Nonce)), RemBytes};
+                        {error, _} ->
+                            {error, bad_body, Nonce, DataProc}
+                    end;
+                false ->
+                    {partial, <<>>, Nonce, DataProc}
+            end;
+        {ok, _} ->
+            {error, bad_header, Nonce, DataProc};
+        {error, _} ->
+            {error, bad_header, Nonce, DataProc}
     end.
 
 -ifdef(TEST).
@@ -135,6 +134,33 @@ partial_header_only_test() ->
     {Boxed, _} = box(Data, Nonce, Key),
     <<Header:34/binary, _Body/binary>> = Boxed,
     {partial, <<>>, Nonce, Header} = unbox(Key, Nonce, Header).
+
+%% An empty body is a complete box (34 bytes, header only), not partial
+%% for ever; whatever follows it is left for the next unbox.
+empty_body_is_complete_test() ->
+    Key   = test_key(),
+    Nonce = test_nonce(),
+    {Empty, N1} = box(<<>>, Nonce, Key),
+    ?assertEqual(34, byte_size(Empty)),
+    {Next, N2} = box(~"after", N1, Key),
+    ?assertEqual({complete, <<>>, N1, Next}, unbox(Key, Nonce, <<Empty/binary, Next/binary>>)),
+    ?assertEqual({complete, ~"after", N2, <<>>}, unbox(Key, N1, Next)).
+
+%% A body that fails authentication ends the stream with an error; it
+%% used to come back as the plaintext <<"bad">>.
+tampered_body_is_an_error_test() ->
+    Key   = test_key(),
+    Nonce = test_nonce(),
+    {Boxed, _} = box(~"hello boxstream", Nonce, Key),
+    <<Header:34/binary, B0, Body/binary>> = Boxed,
+    Tampered = <<Header/binary, (B0 bxor 1), Body/binary>>,
+    ?assertEqual({error, bad_body, Nonce, Tampered}, unbox(Key, Nonce, Tampered)).
+
+%% So does a header boxed with another key (or tampered with).
+wrong_key_header_is_an_error_test() ->
+    Nonce = test_nonce(),
+    {Boxed, _} = box(~"hello boxstream", Nonce, test_key()),
+    ?assertMatch({error, bad_header, Nonce, _}, unbox(test_key(), Nonce, Boxed)).
 
 %% two frames concatenated: unbox the first, then unbox the remainder.
 multi_chunk_test() ->

@@ -202,12 +202,10 @@ to_num(B) when is_binary(B) ->
     end;
 to_num(_) -> undefined.
 
-is_swapped(PropList) ->
-    SecondElement = lists:nth(2, PropList),
-    case SecondElement of
-        {Key, _Value} -> Key == ~"sequence";
-        _ -> false
-    end.
+%% A value with fewer than two keys is not swapped (it is not a valid
+%% message either; validate/2 says so).  lists:nth/2 used to raise on it.
+is_swapped([_, {Key, _Value} | _]) -> Key == ~"sequence";
+is_swapped(_)                      -> false.
 
 build_props(Props, Swapped) ->
     [{~"previous", ?pgv(~"previous", Props)}] ++
@@ -469,6 +467,12 @@ hex(N)             -> $a + N - 10.
 
 
 -ifdef(TEST).
+
+is_swapped_test() ->
+    ?assert(is_swapped([{~"previous", null}, {~"sequence", 1}])),
+    ?assertNot(is_swapped([{~"previous", null}, {~"author", ~"@a"}])),
+    ?assertNot(is_swapped([{~"previous", null}])),
+    ?assertNot(is_swapped([])).
 
 roundtrip_test() ->
     {ok, Cwd} = file:get_cwd(),

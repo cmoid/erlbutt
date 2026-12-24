@@ -920,33 +920,37 @@ open_log(Feed) ->
 %% at which point no feed it supervises is alive to hold a handle.
 reset_log_slots() ->
     Ref = log_slots(),
-    counters:put(Ref, 1, 0),
+    atomics:put(Ref, 1, 0),
     ok.
 
-%% Global count of cached log handles, as a lock-free counter: this is
+%% Global count of cached log handles, as a lock-free atomic: this is
 %% consulted on every cache miss, so it must not serialise feeds through a
-%% process.  Created by ssb_feed_sup before any feed exists; the lazy
+%% process.  An atomic rather than a `counters` counter because claiming
+%% needs add-and-read in one step (claim_log_slot/0).  Created by ssb_feed_sup before any feed exists; the lazy
 %% branch is for tests that start a feed on its own.
 log_slots() ->
     case persistent_term:get(?LOG_SLOTS, undefined) of
         undefined ->
-            Ref = counters:new(1, [write_concurrency]),
+            Ref = atomics:new(1, [{signed, true}]),
             persistent_term:put(?LOG_SLOTS, Ref),
             persistent_term:get(?LOG_SLOTS);
         Ref ->
             Ref
     end.
 
+%% Take a slot by adding first and checking the result, and give it back
+%% if that went over.  Reading and then adding let two feeds both see
+%% Count < Max and both take one, so the cap could be exceeded.
 claim_log_slot() ->
     Ref = log_slots(),
     Max = application:get_env(ssb, max_open_feed_logs, ?MAX_OPEN_LOGS),
-    case counters:get(Ref, 1) < Max of
-        true  -> counters:add(Ref, 1, 1), true;
-        false -> false
+    case atomics:add_get(Ref, 1, 1) =< Max of
+        true  -> true;
+        false -> atomics:sub(Ref, 1, 1), false
     end.
 
 release_log_slot() ->
-    counters:sub(log_slots(), 1, 1).
+    atomics:sub(log_slots(), 1, 1).
 
 %% Drop the write handle.  Called wherever the live log is replaced: an
 %% append handle on a deleted inode still accepts writes, and they go
@@ -1359,11 +1363,35 @@ log_handles_are_capped_test({_Pid, _FeedId, _}) ->
         %% at most Cap of them kept one, and the count agrees with reality
         Held = [P || {P, _} <- Feeds, feed_fd(P) =/= undefined],
         ?assert(length(Held) =< Cap),
-        ?assertEqual(length(Held), counters:get(log_slots(), 1)),
+        ?assertEqual(length(Held), atomics:get(log_slots(), 1)),
         %% and every message really landed
         [?assertMatch(#message{sequence = 1}, ssb_feed:fetch_last_msg(P))
          || {P, _} <- Feeds],
         [gen_server:stop(P) || {P, _} <- Feeds],
+        application:unset_env(ssb, max_open_feed_logs),
+        reset_log_slots()
+    end.
+
+%% Claims racing from many processes never take more than the cap, and
+%% the count ends equal to the slots actually taken.  Check-then-add let
+%% two claimants both pass at Count = Max - 1.
+concurrent_claims_respect_the_cap_test() ->
+    Cap = 5,
+    application:set_env(ssb, max_open_feed_logs, Cap),
+    reset_log_slots(),
+    try
+        Self = self(),
+        Go = make_ref(),
+        Pids = [spawn(fun() ->
+                          receive Go -> ok end,
+                          Self ! {claimed, self(), claim_log_slot()}
+                      end) || _ <- lists:seq(1, 200)],
+        [P ! Go || P <- Pids],
+        Results = [receive {claimed, P, R} -> R end || P <- Pids],
+        Taken = length([true || true <- Results]),
+        ?assertEqual(Cap, Taken),
+        ?assertEqual(Cap, atomics:get(log_slots(), 1))
+    after
         application:unset_env(ssb, max_open_feed_logs),
         reset_log_slots()
     end.
