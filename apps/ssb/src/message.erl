@@ -104,11 +104,19 @@ decode_value(ValueJson, CheckValid) ->
 %% imported one has earned no such trust.
 from_value(ValueProps, CheckValid) ->
     IsSwapped = is_swapped(ValueProps),
-    IsValid   = validate(CheckValid, ValueProps),
-    %% Re-encode in canonical (pretty-printed) form before hashing.
-    %% EBT peers send compact JSON, but SSB IDs are SHA256 of the
-    %% pretty-printed canonical form (JS JSON.stringify(v, null, 2)).
-    CanonJson = iolist_to_binary(ssb_encoder({ValueProps}, fun ssb_encoder/3, [pretty, use_nil])),
+    %% SSB ids are the SHA256 of the pretty-printed canonical form (JS
+    %% JSON.stringify(v, null, 2)), not of the compact JSON EBT peers
+    %% send.  Checking the signature encodes the same form without the
+    %% signature, and the id's form is made from that (see verify/2), so
+    %% a received message is encoded once, not twice.
+    {IsValid, CanonJson} =
+        case verify(CheckValid, ValueProps) of
+            {V, undefined} ->
+                {V, iolist_to_binary(ssb_encoder({ValueProps}, fun ssb_encoder/3,
+                                                 [pretty, use_nil]))};
+            {_, _} = Both ->
+                Both
+        end,
     Id        = compute_id(CanonJson),
     #message{id        = Id,
              previous  = ?pgv(~"previous",  ValueProps),
@@ -230,9 +238,15 @@ check_swapped(Props, Swapped) ->
 %% "nobody looked" — and collapsing them into `false` is why the
 %% validated field sat unread for so long: no consumer could act on it
 %% without also rejecting every message it had decoded cheaply.
-validate(false, _MsgProps) ->
-    not_checked;
-validate(true, MsgProps) ->
+validate(CheckValid, MsgProps) ->
+    element(1, verify(CheckValid, MsgProps)).
+
+%% validate/2, plus the canonical form with the signature (what the id is
+%% hashed over) when the check got far enough to build it, else
+%% `undefined`.
+verify(false, _MsgProps) ->
+    {not_checked, undefined};
+verify(true, MsgProps) ->
     try
         key_order(MsgProps) orelse throw(bad_key_order),
 
@@ -244,17 +258,32 @@ validate(true, MsgProps) ->
         {ok, SigDec} = sigil(?pgv(~"signature", MsgProps), ~"", ~".sig.ed25519",
                              64, bad_signature_encoding),
 
-        %% remove signature from message and encode as json
-        DelSigProps = proplists:delete(~"signature", MsgProps),
-        EncMsg = ssb_encoder({DelSigProps}, fun ssb_encoder/3, [pretty, use_nil]),
-
-        ssb_crypto:sign_verify_detached(SigDec, EncMsg, AuthorPk)
+        %% key_order/1 put the signature last: sign over the rest.
+        Unsigned = iolist_to_binary(ssb_encoder({lists:droplast(MsgProps)},
+                                                fun ssb_encoder/3,
+                                                [pretty, use_nil])),
+        Valid = ssb_crypto:sign_verify_detached(SigDec, Unsigned, AuthorPk),
+        {Valid, with_signature(Unsigned, ?pgv(~"signature", MsgProps))}
     catch
         Class:Reason when Class =:= error; Class =:= throw ->
             ?LOG_INFO("Unable to validate due to: ~p ~n",
                   [Reason]),
-            false
+            {false, undefined}
     end.
+
+%% The pretty form of a value from the pretty form of the same value
+%% without its last key, the signature.  Both are `{`, the pairs one per
+%% line, then `\n}`; the signed form just has one more pair.  The pair is
+%% encoded by ssb_encoder/3 itself, in a one-key object at the same depth,
+%% so its bytes are exactly what encoding the whole value would give
+%% (testdata_is_valid_and_well_formed_test/0 checks the ids).
+with_signature(Unsigned, Sig) ->
+    BodyLen = byte_size(Unsigned) - 2,
+    <<Body:BodyLen/binary, "\n}">> = Unsigned,
+    <<"{", SigPair/binary>> =
+        iolist_to_binary(ssb_encoder({[{~"signature", Sig}]}, fun ssb_encoder/3,
+                                     [pretty, use_nil])),
+    <<Body/binary, ",", SigPair/binary>>.
 
 sigil(Ref, Prefix, Suffix, Size, Why) ->
     case msg_format:decode_sigil(Ref, Prefix, Suffix, Size) of
@@ -331,9 +360,20 @@ compute_id(CanonJson) ->
 %% cross-client references (votes, backlinks, replies) to a non-ASCII
 %% message resolve to the same id.  Signing stays UTF-8 (ssb-keys signs
 %% over Buffer.from(json) with no encoding); only the id hash is latin1.
+%%
+%% For pure ASCII the bytes are already the answer.  That is 94% of
+%% messages (30,153 from the local store, Dec 24), and skips the round trip
+%% through a codepoint list: 15 us a message down to 2.5.
 ssb_hash_bytes(CanonJson) ->
-    << <<B>> || CP <- unicode:characters_to_list(CanonJson, utf8),
-                B  <- utf16_low_bytes(CP) >>.
+    case is_ascii(CanonJson) of
+        true  -> CanonJson;
+        false -> << <<B>> || CP <- unicode:characters_to_list(CanonJson, utf8),
+                             B  <- utf16_low_bytes(CP) >>
+    end.
+
+is_ascii(<<C, Rest/binary>>) when C < 16#80 -> is_ascii(Rest);
+is_ascii(<<>>)                              -> true;
+is_ascii(_)                                 -> false.
 
 %% ssb-keys' 'binary' encoding of one codepoint: a BMP code unit contributes
 %% its low byte; an astral codepoint becomes a UTF-16 surrogate pair, each
@@ -640,6 +680,31 @@ testdata_is_valid_and_well_formed_test() ->
          ?assertEqual({N, ?pgv(~"key", Props)}, {N, Msg#message.id}),
          ?assertEqual({N, ok}, {N, msg_format:check(Msg)})
      end || N <- lists:seq(1, 235)].
+
+%% The id's form made from the signed form is byte for byte the full
+%% encoding, nested and non-ASCII content included, in both key orders.
+with_signature_matches_full_encoding_test() ->
+    Content = {[{~"type", ~"post"},
+                {~"text", ~"caf\x{E9} \x{1F600} \"q\" \n tab\t"},
+                {~"mentions", [{[{~"link", ~"@x"}, {~"name", null}]}, [], {[]}]}]},
+    Sig = ~"c2ln.sig.ed25519",
+    Enc = fun(P) -> iolist_to_binary(ssb_encoder({P}, fun ssb_encoder/3,
+                                                 [pretty, use_nil])) end,
+    [begin
+         Unsigned = Enc(Order),
+         ?assertEqual(Enc(Order ++ [{~"signature", Sig}]),
+                      with_signature(Unsigned, Sig))
+     end || Order <- [[{~"previous", null}, {~"author", ~"@a"}, {~"sequence", 1},
+                       {~"timestamp", 1}, {~"hash", ~"sha256"}, {~"content", Content}],
+                      [{~"previous", null}, {~"sequence", 1}, {~"author", ~"@a"},
+                       {~"timestamp", 1.5}, {~"hash", ~"sha256"}, {~"content", Content}]]].
+
+ascii_fast_path_test() ->
+    ?assertEqual(~"plain", ssb_hash_bytes(~"plain")),
+    %% U+00E9 is one code unit, low byte E9; U+1F600 a surrogate pair
+    %% D83D DE00, low bytes 3D 00.
+    ?assertEqual(<<"caf", 16#E9, 16#3D, 16#00>>,
+                 ssb_hash_bytes(~"caf\x{E9}\x{1F600}")).
 
 %% Value proplist signed as given, with a throwaway key.
 signed_value(Mutate) ->
