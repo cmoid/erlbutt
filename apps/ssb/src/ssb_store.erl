@@ -217,6 +217,16 @@ init([]) ->
     %% reason — anything lost here is refolded from the log.
     ok = esqlite3:exec(Db, "PRAGMA journal_mode=WAL;"),
     ok = esqlite3:exec(Db, "PRAGMA synchronous=NORMAL;"),
+    %% Checkpoint every 10000 WAL pages (~40 MB), not SQLite's 1000.
+    %% Storing a message writes ~13 pages (its views' index entries land
+    %% on random pages), so at 1000 a checkpoint, with its fsync, came
+    %% every ~75 messages.  At 10000 storing a received message cost
+    %% 10-20% less (make bench on a 38k-message store, Dec 24, medians of
+    %% three runs: 351 -> 320 us and 333 -> 261 us; the laptop varies by
+    %% about 10% run to run).
+    %% What it costs: a bigger WAL between checkpoints, and more of it to
+    %% replay after a crash.  Durability is unchanged.
+    ok = esqlite3:exec(Db, "PRAGMA wal_autocheckpoint=10000;"),
     ok = esqlite3:exec(Db, "PRAGMA foreign_keys=ON;"),
     %% Let SQLite wait out a lock itself instead of handing us SQLITE_BUSY.
     %%
